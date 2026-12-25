@@ -6,8 +6,8 @@ namespace r2w {
 
 struct Settings {
     bool enabled = true;
-    int toggle_key = 0x76;     // VK_F7: Frame Warp on/off (avoids Jester/DLSS mod F8)
-    int calibrate_key = 0x7A;  // VK_F11: start / finish the 360 degree turn calibration (avoids Jester F9)
+    int toggle_key = 0x76;     // VK_F7: Frame Warp on/off (avoids F8 command mode conflict)
+    int calibrate_key = 0x7A;  // VK_F11: start / finish the 360 degree turn calibration
     int trace_key = 0x79;      // VK_F10: write one frame's drawing steps to ReShade.log (HUD diagnostics)
 
     // How warped frames are shown.

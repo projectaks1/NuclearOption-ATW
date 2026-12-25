@@ -73,7 +73,7 @@ Install these three prerequisites first:
 
 | Hotkey | Action |
 | :--- | :--- |
-| **F7** | Toggle Asynchronous Timewarp on / off|
+| **F7** | Toggle Asynchronous Timewarp on / off |
 | **F10** | Dump one frame's render-pass trace to `ReShade.log` (diagnostics) |
 | **F11** | Manual 360° sensitivity calibration (only needed if disabling the bridge) |
 | **Home** | Open ReShade menu → **Add-ons → Reflex2Warp** |
@@ -102,11 +102,15 @@ Install these three prerequisites first:
 
 ---
 
-## Credits & Licensing
+## Contributors, Credits & Licensing
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license texts and notices.
 
-Special thanks to:
+### Contributors
+- **projectaks1** — Project author, architecture direction, testing, and tuning
+- **Google Gemini** — Co-development, Unity URP / D3D12 HLSL implementation, debugging, and documentation
+
+### Upstream Credits & Special Thanks
 - **JeanueOW** for [Reflex2Warp](https://github.com/JeanueOW/reflex2warp)
 - **chasmlol** for [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab) and [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)
 - **Talon-One-Fighter-Squadron** for [Frame Generation for Nuclear Option (`NuclearOptionDLSS`)](https://github.com/Talon-One-Fighter-Squadron/nuclear-option-frame-generation)
