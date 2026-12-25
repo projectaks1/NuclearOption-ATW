@@ -1,0 +1,1681 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using UnityEngine;
+using UnityEngine.Experimental.Rendering;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Rendering.Universal;
+
+namespace NuclearOptionWarpBridge
+{
+    // Captures the URP final color target right at RenderPassEvent.AfterRendering (600),
+    // before Screen Space - Overlay Canvas UI (minimap, flares, capacitor, chat, etc.) draws.
+    internal sealed class HudlessCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Color;
+            public RenderTexture Target;
+            public bool FlipY;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+        public int Width => _rts[0] != null ? _rts[0].width : 0;
+        public int Height => _rts[0] != null ? _rts[0].height : 0;
+
+        public ulong GetPtrForFrame(uint frame)
+        {
+            int slot = (int)(frame % RingCount);
+            return _nativePtrs[slot];
+        }
+
+        public HudlessCapturePass(Action<string> logInfo = null, bool warpFlightHud = true, bool splitAircraftHud = false)
+        {
+            _logInfo = logInfo;
+            SetWarpFlightHud(warpFlightHud, splitAircraftHud);
+        }
+
+        // V7.1 / V8.1: HUDUnifiedGlowPass composites Layer 9 (World Markers) at RenderPassEvent.AfterRendering (1000).
+        //  - warpFlightHud=true, splitAircraftHud=true  -> capture at 1003 (AfterRendering+3): strictly AFTER
+        //    PostWorldHudCapturePass (1001) & AircraftHudCompositePass (1002), strictly BEFORE HmdVisorCompositePass (1004)
+        //    & Canvas UI, so Layer 4 static UI gets ONLY Visor HMD + Canvas UI while Layer 2 gets Aircraft Nose HUD!
+        //  - warpFlightHud=true, splitAircraftHud=false -> capture at 1001 (AfterRendering+1).
+        //  - warpFlightHud=false                        -> capture at 999 (AfterRendering-1).
+        public void SetWarpFlightHud(bool warpFlightHud, bool splitAircraftHud = false)
+        {
+            int offset = !warpFlightHud ? -1 : (splitAircraftHud ? 3 : 1);
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering + offset);
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0)
+                return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch)
+                return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_SRGB, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = true,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                RenderTexture rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpHudlessRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated())
+                return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null)
+                return;
+            if (!camData.resolveFinalTarget)
+                return;
+            TextureHandle srcTex = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!srcTex.IsValid())
+                return;
+
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpHudlessCapture", out PassData data))
+            {
+                data.Color = srcTex;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                builder.UseTexture(data.Color, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.Target == null || !d.Target.IsCreated())
+                        return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    RTHandle src = d.Color;
+                    if (d.FlipY)
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(1f, -1f), new Vector2(0f, 1f));
+                    else
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target));
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                _logInfo?.Invoke($"HudlessCapturePass active ({RingCount}x ring): cam={camName} final={camData.resolveFinalTarget} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V7: Captures cockpitCamRender's native depth buffer right after opaque cockpit meshes draw.
+    // Because Nuclear Option draws the cockpit on a dedicated overlay camera (cockpitCamRender) that clears
+    // depth to 0.0 (reversed-Z), any pixel with depth > 0 in this R32_SFloat copy is a pixel-exact cockpit pixel.
+    internal sealed class CockpitMaskCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Depth;
+            public RenderTexture Target;
+            public bool FlipY;
+            public int ViewW;
+            public int ViewH;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+
+        public ulong GetPtrForFrame(uint frame)
+        {
+            int slot = (int)(frame % RingCount);
+            return _nativePtrs[slot];
+        }
+
+        public CockpitMaskCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            // V8.2: AfterRenderingTransparents (500) matches NuclearDLSS::afterPass (501), so alpha-cutout
+            // and transparent cockpit/canopy meshes that write depth are captured alongside opaques.
+            renderPassEvent = RenderPassEvent.AfterRenderingTransparents;
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0)
+                return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch)
+                return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R32_SFloat, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = false,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                RenderTexture rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpCockpitMaskRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated())
+                return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null)
+                return;
+
+            TextureHandle srcDepth = resData.activeDepthTexture.IsValid() ? resData.activeDepthTexture : resData.cameraDepth;
+            if (!srcDepth.IsValid())
+                return;
+
+            var srcDesc = renderGraph.GetTextureDesc(srcDepth);
+            int viewW = camData.cameraTargetDescriptor.width;
+            int viewH = camData.cameraTargetDescriptor.height;
+
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpCockpitMaskCapture", out PassData data))
+            {
+                data.Depth = srcDepth;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                data.ViewW = viewW;
+                data.ViewH = viewH;
+                builder.UseTexture(data.Depth, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.Target == null || !d.Target.IsCreated())
+                        return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    RTHandle src = d.Depth;
+                    int rw = src.rt != null ? src.rt.width : 0;
+                    int rh = src.rt != null ? src.rt.height : 0;
+                    float sx = (rw > 0 && d.ViewW > 0 && d.ViewW < rw) ? ((float)d.ViewW / (float)rw) : 1f;
+                    float sy = (rh > 0 && d.ViewH > 0 && d.ViewH < rh) ? ((float)d.ViewH / (float)rh) : 1f;
+                    if (d.FlipY)
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, -sy), new Vector2(0f, sy));
+                    else
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, sy), Vector2.zero);
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                float near = camData.camera != null ? camData.camera.nearClipPlane : 0f;
+                float far = camData.camera != null ? camData.camera.farClipPlane : 0f;
+                _logInfo?.Invoke($"CockpitMaskCapturePass active ({RingCount}x ring): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height} view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8.3: Captures mainCamera's 100% UNOCCLUDED outside-world reversed-Z depth buffer (R32_SFloat)
+    // right after mainCamera renders world geometry (before cockpitCamRender draws cockpit/canopy/wings).
+    // Replaces kClearCockpitDepth's fake far-plane (1.0) behind canopy bars & dashboard with exact terrain
+    // depth so 6-DoF low-altitude translation produces ZERO disocclusion holes along cockpit silhouettes!
+    internal sealed class WorldDepthCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Depth;
+            public RenderTexture Target;
+            public bool FlipY;
+            public int ViewW;
+            public int ViewH;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+
+        public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+
+        public WorldDepthCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = RenderPassEvent.AfterRenderingTransparents;
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0)
+                return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch)
+                return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            RenderTextureDescriptor desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R32_SFloat, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = false,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                RenderTexture rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpWorldDepthRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated())
+                return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null)
+                return;
+
+            TextureHandle srcDepth = resData.activeDepthTexture.IsValid() ? resData.activeDepthTexture : resData.cameraDepth;
+            if (!srcDepth.IsValid())
+                return;
+
+            var srcDesc = renderGraph.GetTextureDesc(srcDepth);
+            int viewW = camData.cameraTargetDescriptor.width;
+            int viewH = camData.cameraTargetDescriptor.height;
+
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpWorldDepthCapture", out PassData data))
+            {
+                data.Depth = srcDepth;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                data.ViewW = viewW;
+                data.ViewH = viewH;
+                builder.UseTexture(data.Depth, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.Target == null || !d.Target.IsCreated())
+                        return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    RTHandle src = d.Depth;
+                    int rw = src.rt != null ? src.rt.width : 0;
+                    int rh = src.rt != null ? src.rt.height : 0;
+                    float sx = (rw > 0 && d.ViewW > 0 && d.ViewW < rw) ? ((float)d.ViewW / (float)rw) : 1f;
+                    float sy = (rh > 0 && d.ViewH > 0 && d.ViewH < rh) ? ((float)d.ViewH / (float)rh) : 1f;
+                    if (d.FlipY)
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, -sy), new Vector2(0f, sy));
+                    else
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, sy), Vector2.zero);
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                float near = camData.camera != null ? camData.camera.nearClipPlane : 0f;
+                float far = camData.camera != null ? camData.camera.farClipPlane : 0f;
+                _logInfo?.Invoke($"V8.3 WorldDepthCapturePass active ({RingCount}x ring): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height} view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8: Captures the exact vanilla tone-mapped World+Cockpit color target at AfterRendering-1 (999),
+    // strictly BEFORE HUDUnifiedGlowPass (1000). Paired with HudlessCapturePass (1001, after HUDUnifiedGlowPass),
+    // this lets reflex2warp cleanly separate Layer 2 (Cockpit RGBA) and Layer 3 (World-locked Flight HUD RGBA)
+    // with exact vanilla post-processing and glow.
+    internal sealed class PreHudCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Color;
+            public RenderTexture Target;
+            public bool FlipY;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+
+        public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+
+        public PreHudCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering - 1);
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0) return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_SRGB, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = true,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                var rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpPreHudRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated()) return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null || !camData.resolveFinalTarget) return;
+
+            TextureHandle srcTex = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!srcTex.IsValid()) return;
+
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpPreHudCapture", out PassData data))
+            {
+                data.Color = srcTex;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                builder.UseTexture(data.Color, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.Target == null || !d.Target.IsCreated()) return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    RTHandle src = d.Color;
+                    if (d.FlipY)
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(1f, -1f), new Vector2(0f, 1f));
+                    else
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target));
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                _logInfo?.Invoke($"V8 PreHudCapturePass active ({RingCount}x ring): cam={camName} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8: Captures mainCamera's 100% UNOCCLUDED outside-world HDR color right before cockpitRenderer
+    // draws the cockpit & canopy bars over it (BeforeRenderingOpaques on cockpitCamRender).
+    // Gives reflex2warp real sky & ground pixels behind every canopy bar so banking/sideways flight
+    // has ZERO disocclusion shimmer along canopy bars!
+    internal sealed class WorldPreCockpitCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Color;
+            public RenderTexture Target;
+            public bool FlipY;
+            public int ViewW;
+            public int ViewH;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly RTHandle[] _rtHandles = new RTHandle[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+
+        public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+
+        public WorldPreCockpitCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = RenderPassEvent.BeforeRenderingOpaques;
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0) return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rtHandles[i] != null)
+                {
+                    _rtHandles[i].Release();
+                    _rtHandles[i] = null;
+                }
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R16G16B16A16_SFloat, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = false,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                var rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpWorldPreCockpitHDR_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Bilinear,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _rtHandles[i] = RTHandles.Alloc(rt);
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            RTHandle targetHandle = _rtHandles[slot];
+            if (targetRt == null || !targetRt.IsCreated() || targetHandle == null) return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null) return;
+
+            TextureHandle srcTex = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!srcTex.IsValid()) return;
+
+            var srcDesc = renderGraph.GetTextureDesc(srcTex);
+            int viewW = camData.cameraTargetDescriptor.width;
+            int viewH = camData.cameraTargetDescriptor.height;
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpWorldPreCockpitCapture", out PassData data))
+            {
+                data.Color = srcTex;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                data.ViewW = viewW;
+                data.ViewH = viewH;
+                builder.UseTexture(data.Color, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    RTHandle src = d.Color;
+                    if (src == null || d.Target == null || !d.Target.IsCreated()) return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    int rw = src.rt != null ? src.rt.width : 0;
+                    int rh = src.rt != null ? src.rt.height : 0;
+                    float sx = (rw > 0 && d.ViewW > 0 && d.ViewW < rw) ? ((float)d.ViewW / (float)rw) : 1f;
+                    float sy = (rh > 0 && d.ViewH > 0 && d.ViewH < rh) ? ((float)d.ViewH / (float)rh) : 1f;
+                    Vector4 scaleBias = d.FlipY
+                        ? new Vector4(sx, -sy, 0f, sy)
+                        : new Vector4(sx, sy, 0f, 0f);
+                    cmd.SetRenderTarget(new RenderTargetIdentifier(d.Target));
+                    cmd.SetViewport(new Rect(0f, 0f, d.Target.width, d.Target.height));
+                    Blitter.BlitTexture(cmd, src, scaleBias, 0, false);
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                _logInfo?.Invoke($"V8 WorldPreCockpitCapturePass active ({RingCount}x ring, Blitter): cam={camName} src={srcDesc.width}x{srcDesc.height}({srcDesc.colorFormat}) view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
+            }
+        }
+
+        public void ReleaseTargets()
+        {
+            DrainRetired(forceAll: false);
+            bool any = false;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rtHandles[i] != null)
+                {
+                    _rtHandles[i].Release();
+                    _rtHandles[i] = null;
+                    any = true;
+                }
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                    any = true;
+                }
+                _nativePtrs[i] = 0;
+            }
+            if (any)
+            {
+                NativePtr = 0;
+                _lastLoggedCam = null;
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rtHandles[i] != null)
+                {
+                    _rtHandles[i].Release();
+                    _rtHandles[i] = null;
+                }
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8.2: Produces a native 2560x1600, 100% color-matched sRGB copy of the UNOCCLUDED outside world by
+    // passing NuclearDLSS's native 2560x1600 DLSS-upscaled world HDR (or fallback WorldPreCockpitHDR)
+    // through URP's own exact UberPost shader + _InternalLut at AfterRendering-1 (999), right alongside
+    // PreHudCapturePass. Eliminates all kExposureFit discolouration AND enables native 2560x1600 4x-MSAA
+    // cockpit edge extraction in reflex2warp (zero white outline!).
+    internal sealed class WorldPostCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public RenderTexture SrcRt;
+            public RenderTexture TargetRt;
+            public TextureHandle InternalLut;
+            public Material SourceUberMat;
+            public Material WorldUberMat;
+            public Vector4 ScaleBias;
+            public bool UseUber;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedKey;
+
+        private Material _worldUberMat;
+
+        private static bool _reflectInit;
+        private static FieldInfo _dlssSelfField;
+        private static FieldInfo _dlssDisabledField;
+        private static FieldInfo _dlssOutputField;
+        private static FieldInfo _dlssDetailedField;
+        private static PropertyInfo _dlssActiveQualityProp;
+        private static PropertyInfo _dlssSharpeningProp;
+        private static FieldInfo _urPostProcessRgField;
+        private static FieldInfo _ppMaterialsField;
+        private static FieldInfo _ppUberField;
+        private static readonly int InternalLutId = Shader.PropertyToID("_InternalLut");
+        private static readonly int LutParamsId = Shader.PropertyToID("_Lut_Params");
+        private static readonly int UserLutId = Shader.PropertyToID("_UserLut");
+        private static readonly int UserLutParamsId = Shader.PropertyToID("_UserLut_Params");
+        private static readonly int VignetteParams1Id = Shader.PropertyToID("_Vignette_Params1");
+        private static readonly int VignetteParams2Id = Shader.PropertyToID("_Vignette_Params2");
+        private static readonly int BloomTexId = Shader.PropertyToID("_Bloom_Texture");
+        private static readonly int BloomParamsId = Shader.PropertyToID("_Bloom_Params");
+        private static readonly int LensDirtTexId = Shader.PropertyToID("_LensDirt_Texture");
+        private static readonly int LensDirtParamsId = Shader.PropertyToID("_LensDirt_Params");
+        private static readonly int LensDirtIntensityId = Shader.PropertyToID("_LensDirt_Intensity");
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+        public WorldPreCockpitCapturePass FallbackHdrPass { get; set; }
+
+        public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+
+        public WorldPostCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering - 1);
+        }
+
+        private static void EnsureReflection()
+        {
+            if (_reflectInit) return;
+            _reflectInit = true;
+            try
+            {
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    Type dt = asm.GetType("NuclearDLSS", false);
+                    if (dt != null)
+                    {
+                        _dlssSelfField = dt.GetField("self", Any);
+                        _dlssDisabledField = dt.GetField("disabled", Any);
+                        _dlssOutputField = dt.GetField("output", Any);
+                        _dlssDetailedField = dt.GetField("detailed", Any);
+                        _dlssActiveQualityProp = dt.GetProperty("ActiveQuality", Any);
+                        _dlssSharpeningProp = dt.GetProperty("Sharpening", Any);
+                        break;
+                    }
+                }
+                _urPostProcessRgField = typeof(UniversalRenderer).GetField("m_PostProcessPassRenderGraph", Any);
+                if (_urPostProcessRgField != null)
+                {
+                    _ppMaterialsField = _urPostProcessRgField.FieldType.GetField("m_Materials", Any);
+                    if (_ppMaterialsField != null)
+                        _ppUberField = _ppMaterialsField.FieldType.GetField("uber", Any);
+                }
+            }
+            catch { }
+        }
+
+        public static bool IsDlssWorldOutputAvailable()
+        {
+            EnsureReflection();
+            return TryGetDlssWorldOutput() != null;
+        }
+
+        private static RenderTexture TryGetDlssWorldOutput()
+        {
+            if (_dlssSelfField == null || _dlssOutputField == null)
+                return null;
+            try
+            {
+                object self = _dlssSelfField.GetValue(null);
+                if (self == null) return null;
+                if (_dlssDisabledField != null && (bool)_dlssDisabledField.GetValue(self))
+                    return null;
+                if (_dlssActiveQualityProp != null)
+                {
+                    object q = _dlssActiveQualityProp.GetValue(self, null);
+                    if (q != null && Convert.ToInt32(q) == 0)
+                        return null;
+                }
+                bool sharp = _dlssSharpeningProp != null && (bool)_dlssSharpeningProp.GetValue(self, null);
+                RenderTexture rt = (sharp && _dlssDetailedField != null) ? (_dlssDetailedField.GetValue(self) as RenderTexture) : null;
+                if (rt == null || !rt.IsCreated())
+                    rt = _dlssOutputField.GetValue(self) as RenderTexture;
+                return (rt != null && rt.IsCreated()) ? rt : null;
+            }
+            catch { return null; }
+        }
+
+        private static Material TryGetUberMaterial(ScriptableRenderer renderer)
+        {
+            if (renderer == null || _urPostProcessRgField == null || _ppMaterialsField == null || _ppUberField == null)
+                return null;
+            try
+            {
+                object pp = _urPostProcessRgField.GetValue(renderer);
+                if (pp == null) return null;
+                object mats = _ppMaterialsField.GetValue(pp);
+                if (mats == null) return null;
+                return _ppUberField.GetValue(mats) as Material;
+            }
+            catch { return null; }
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0) return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_SRGB, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = true,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                var rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpWorldPostRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated()) return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null || !camData.resolveFinalTarget) return;
+
+            EnsureReflection();
+            RenderTexture dlssRt = TryGetDlssWorldOutput();
+            bool fromDlss = dlssRt != null;
+            RenderTexture srcRt = fromDlss ? dlssRt : (FallbackHdrPass != null ? FallbackHdrPass.GetRtForFrame(curFrame) : null);
+            if (srcRt == null || !srcRt.IsCreated()) return;
+
+            Material uberMat = TryGetUberMaterial(camData.renderer);
+            bool hasLut = resData.internalColorLut.IsValid();
+            bool useUber = uberMat != null && uberMat.shader != null && hasLut;
+            if (useUber)
+            {
+                if (_worldUberMat == null || _worldUberMat.shader != uberMat.shader)
+                {
+                    if (_worldUberMat != null) UnityEngine.Object.Destroy(_worldUberMat);
+                    // V8.2.1: Create cleanly from shader (NEVER clone uberMat directly, so transient
+                    // RenderGraph textures like _Bloom_Texture are NEVER referenced by our material!).
+                    _worldUberMat = new Material(uberMat.shader) { name = "NoWarpWorldUberPost", hideFlags = HideFlags.HideAndDontSave };
+                    _worldUberMat.SetTexture(BloomTexId, Texture2D.blackTexture);
+                    _worldUberMat.SetVector(BloomParamsId, Vector4.zero);
+                    _worldUberMat.SetTexture(LensDirtTexId, Texture2D.blackTexture);
+                    _worldUberMat.SetVector(LensDirtParamsId, Vector4.zero);
+                    _worldUberMat.SetFloat(LensDirtIntensityId, 0f);
+                }
+            }
+
+            Vector4 scaleBias = fromDlss
+                ? new Vector4(1f, 1f, 0f, 0f)
+                : (FlipY ? new Vector4(1f, -1f, 0f, 1f) : new Vector4(1f, 1f, 0f, 0f));
+
+            // V8.2.1: AddUnsafePass avoids importing NuclearDLSS::output (which NGX transitions natively) or
+            // targetRt into RenderGraph, ensuring targetRt always ends in D3D12_RESOURCE_STATE_RENDER_TARGET
+            // and never triggers aliased transient-heap or cross-API barrier hazards!
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpWorldPostCapture", out PassData data))
+            {
+                data.SrcRt = srcRt;
+                data.TargetRt = targetRt;
+                data.InternalLut = resData.internalColorLut;
+                data.SourceUberMat = uberMat;
+                data.WorldUberMat = _worldUberMat;
+                data.ScaleBias = scaleBias;
+                data.UseUber = useUber;
+                if (useUber)
+                    builder.UseTexture(data.InternalLut, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.SrcRt == null || !d.SrcRt.IsCreated() || d.TargetRt == null || !d.TargetRt.IsCreated())
+                        return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    if (d.UseUber && d.SourceUberMat != null && d.WorldUberMat != null)
+                    {
+                        Material srcM = d.SourceUberMat;
+                        Material dstM = d.WorldUberMat;
+                        dstM.SetVector(LutParamsId, srcM.GetVector(LutParamsId));
+                        dstM.SetVector(UserLutParamsId, srcM.GetVector(UserLutParamsId));
+                        Texture userLut = srcM.GetTexture(UserLutId);
+                        bool validUserLut = userLut is Texture2D;
+                        dstM.SetTexture(UserLutId, validUserLut ? userLut : Texture2D.blackTexture);
+                        dstM.SetVector(VignetteParams1Id, srcM.GetVector(VignetteParams1Id));
+                        dstM.SetVector(VignetteParams2Id, srcM.GetVector(VignetteParams2Id));
+                        RTHandle lut = d.InternalLut;
+                        if (lut != null)
+                            dstM.SetTexture(InternalLutId, lut);
+                        CoreUtils.SetKeyword(dstM, "_HDR_GRADING", srcM.IsKeywordEnabled("_HDR_GRADING"));
+                        CoreUtils.SetKeyword(dstM, "_TONEMAP_ACES", srcM.IsKeywordEnabled("_TONEMAP_ACES"));
+                        CoreUtils.SetKeyword(dstM, "_TONEMAP_NEUTRAL", srcM.IsKeywordEnabled("_TONEMAP_NEUTRAL"));
+                        CoreUtils.SetKeyword(dstM, "_VIGNETTE", srcM.IsKeywordEnabled("_VIGNETTE"));
+                        CoreUtils.SetKeyword(dstM, "_USER_LUT", validUserLut && srcM.IsKeywordEnabled("_USER_LUT"));
+                        cmd.SetRenderTarget(new RenderTargetIdentifier(d.TargetRt));
+                        cmd.SetViewport(new Rect(0f, 0f, d.TargetRt.width, d.TargetRt.height));
+                        Blitter.BlitTexture(cmd, new RenderTargetIdentifier(d.SrcRt), d.ScaleBias, dstM, 0);
+                    }
+                    else
+                    {
+                        cmd.Blit(d.SrcRt, new RenderTargetIdentifier(d.TargetRt));
+                    }
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            string key = $"{camName}|dlss={fromDlss}|uber={useUber}|{srcRt.width}x{srcRt.height}";
+            if (_lastLoggedKey != key)
+            {
+                _lastLoggedKey = key;
+                _logInfo?.Invoke($"V8.2.1 WorldPostCapturePass active ({RingCount}x ring, unsafe): cam={camName} src='{srcRt.name}'({srcRt.width}x{srcRt.height}) fromDlss={fromDlss} uber={useUber} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            if (_worldUberMat != null)
+            {
+                UnityEngine.Object.Destroy(_worldUberMat);
+                _worldUberMat = null;
+            }
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8.1: Captures World+Cockpit+WorldMarkers right at RenderPassEvent.AfterRendering+1 (1001),
+    // strictly AFTER HUDUnifiedGlowPass (1000, Layer 9 World Markers) and strictly BEFORE
+    // AircraftHudCompositePass (1002, Layer 30 Aircraft-Locked Nose HUD).
+    // Paired with PreHudCapturePass (999) and HudlessCapturePass (1003), reflex2warp extracts:
+    //   - Layer 3 (World Markers, to_drawn_hud) = diff(PostWorldHud, PreHud)
+    //   - Layer 2b (Aircraft Nose HUD, merged into Layer 2 to_drawn_head) = diff(PostAircraftHud, PostWorldHud)
+    internal sealed class PostWorldHudCapturePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public TextureHandle Color;
+            public RenderTexture Target;
+            public bool FlipY;
+        }
+
+        private struct RetiredRt
+        {
+            public RenderTexture Rt;
+            public int ReleaseAfterFrame;
+        }
+
+        private const int RingCount = 4;
+        private readonly RenderTexture[] _rts = new RenderTexture[RingCount];
+        private readonly ulong[] _nativePtrs = new ulong[RingCount];
+        private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
+        private readonly Action<string> _logInfo;
+        private string _lastLoggedCam;
+
+        public ulong NativePtr { get; private set; }
+        public uint LastCapturedFrame { get; private set; }
+        public bool FlipY { get; set; } = true;
+
+        public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+
+        public PostWorldHudCapturePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering + 1);
+        }
+
+        public void EnsureTarget(int width, int height)
+        {
+            DrainRetired(forceAll: false);
+            if (width <= 0 || height <= 0) return;
+
+            bool allMatch = true;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] == null || !_rts[i].IsCreated() || _rts[i].width != width || _rts[i].height != height)
+                {
+                    allMatch = false;
+                    break;
+                }
+            }
+            if (allMatch) return;
+
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _retireQueue.Add(new RetiredRt { Rt = _rts[i], ReleaseAfterFrame = Time.frameCount + 8 });
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+
+            var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_SRGB, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = true,
+                enableRandomWrite = false
+            };
+
+            for (int i = 0; i < RingCount; i++)
+            {
+                var rt = new RenderTexture(desc)
+                {
+                    name = $"NoWarpPostWorldHudRT_{i}",
+                    hideFlags = HideFlags.HideAndDontSave,
+                    filterMode = FilterMode.Point,
+                    wrapMode = TextureWrapMode.Clamp
+                };
+                rt.Create();
+                _rts[i] = rt;
+                _nativePtrs[i] = unchecked((ulong)rt.GetNativeTexturePtr().ToInt64());
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            uint curFrame = unchecked((uint)Time.frameCount);
+            int slot = (int)(curFrame % RingCount);
+            RenderTexture targetRt = _rts[slot];
+            if (targetRt == null || !targetRt.IsCreated()) return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null || !camData.resolveFinalTarget) return;
+
+            TextureHandle srcTex = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!srcTex.IsValid()) return;
+
+            using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpPostWorldHudCapture", out PassData data))
+            {
+                data.Color = srcTex;
+                data.Target = targetRt;
+                data.FlipY = FlipY;
+                builder.UseTexture(data.Color, AccessFlags.Read);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
+                {
+                    if (d.Target == null || !d.Target.IsCreated()) return;
+                    CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
+                    RTHandle src = d.Color;
+                    if (d.FlipY)
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(1f, -1f), new Vector2(0f, 1f));
+                    else
+                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target));
+                });
+            }
+
+            LastCapturedFrame = curFrame;
+            ulong ptr = unchecked((ulong)targetRt.GetNativeTexturePtr().ToInt64());
+            _nativePtrs[slot] = ptr;
+            NativePtr = ptr;
+            string camName = camData.camera != null ? camData.camera.name : "null";
+            if (_lastLoggedCam != camName)
+            {
+                _lastLoggedCam = camName;
+                _logInfo?.Invoke($"V8.1 PostWorldHudCapturePass active ({RingCount}x ring): cam={camName} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
+            }
+        }
+
+        private void DrainRetired(bool forceAll)
+        {
+            int now = Time.frameCount;
+            for (int i = _retireQueue.Count - 1; i >= 0; i--)
+            {
+                if (forceAll || now >= _retireQueue[i].ReleaseAfterFrame)
+                {
+                    RenderTexture old = _retireQueue[i].Rt;
+                    _retireQueue.RemoveAt(i);
+                    if (old != null)
+                    {
+                        old.Release();
+                        UnityEngine.Object.Destroy(old);
+                    }
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            NativePtr = 0;
+            for (int i = 0; i < RingCount; i++)
+            {
+                if (_rts[i] != null)
+                {
+                    _rts[i].Release();
+                    UnityEngine.Object.Destroy(_rts[i]);
+                    _rts[i] = null;
+                }
+                _nativePtrs[i] = 0;
+            }
+            DrainRetired(forceAll: true);
+        }
+    }
+
+    // V8.1: Composites the aircraft-locked PhysicalHUDCenter RT (Layer 30) onto activeColorTexture at
+    // RenderPassEvent.AfterRendering+2 (1002), strictly AFTER PostWorldHudCapturePass (1001) and
+    // strictly BEFORE HudlessCapturePass (1003), so reflex2warp merges nose HUD into Layer 2 (to_drawn_head).
+    internal sealed class AircraftHudCompositePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public Material Material;
+            public MaterialPropertyBlock Mpb;
+            public TextureHandle HudHandle;
+        }
+
+        private static readonly int MainTexId = Shader.PropertyToID("_MainTex");
+        private static readonly int GlowTexId = Shader.PropertyToID("_GlowTex");
+        private static readonly int BlitScaleBiasId = Shader.PropertyToID("_BlitScaleBias");
+        private static readonly Vector4 IdentityScaleBias = new Vector4(1f, 1f, 0f, 0f);
+        private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
+        private readonly Action<string> _logInfo;
+        private RenderTexture _cachedRt;
+        private RTHandle _cachedHandle;
+        private bool _loggedActive;
+
+        public RenderTexture HudTexture { get; set; }
+        public Material CompositeMaterial { get; set; }
+        public Action<MaterialPropertyBlock> WriteProps { get; set; }
+
+        public AircraftHudCompositePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering + 2);
+        }
+
+        public void Dispose()
+        {
+            if (_cachedHandle != null)
+            {
+                _cachedHandle.Release();
+                _cachedHandle = null;
+            }
+            _cachedRt = null;
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            if (HudTexture == null || !HudTexture.IsCreated() || CompositeMaterial == null)
+                return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null || !camData.resolveFinalTarget)
+                return;
+
+            TextureHandle dst = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!dst.IsValid())
+                return;
+
+            if (!ReferenceEquals(_cachedRt, HudTexture) || _cachedHandle == null)
+            {
+                if (_cachedHandle != null) _cachedHandle.Release();
+                _cachedRt = HudTexture;
+                _cachedHandle = RTHandles.Alloc(HudTexture);
+            }
+
+            TextureHandle hudHandle = renderGraph.ImportTexture(_cachedHandle);
+
+            _mpb.Clear();
+            WriteProps?.Invoke(_mpb);
+            _mpb.SetTexture(MainTexId, HudTexture);
+            _mpb.SetTexture(GlowTexId, Texture2D.blackTexture);
+            _mpb.SetVector(BlitScaleBiasId, IdentityScaleBias);
+
+            using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass<PassData>("NoWarpAircraftHudComposite", out PassData data))
+            {
+                data.Material = CompositeMaterial;
+                data.Mpb = _mpb;
+                data.HudHandle = hudHandle;
+                builder.UseTexture(data.HudHandle, AccessFlags.Read);
+                builder.SetRenderAttachment(dst, 0, AccessFlags.ReadWrite);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, RasterGraphContext ctx) =>
+                {
+                    if (d.Material == null) return;
+                    ctx.cmd.DrawProcedural(Matrix4x4.identity, d.Material, 0, MeshTopology.Triangles, 3, 1, d.Mpb);
+                });
+            }
+
+            if (!_loggedActive)
+            {
+                _loggedActive = true;
+                _logInfo?.Invoke($"V8.1 AircraftHudCompositePass active at AfterRendering+2: rt={HudTexture.width}x{HudTexture.height} mat='{CompositeMaterial.name}' isBackBuf={resData.isActiveTargetBackBuffer}");
+            }
+        }
+    }
+
+    // V8 / V8.1: Composites the camera/visor-locked PhysicalHMDCenter RT onto activeColorTexture at
+    // RenderPassEvent.AfterRendering+4 (1004), strictly AFTER HudlessCapturePass (1003).
+    // That puts PhysicalHMDCenter (target designator + docked visor readouts) directly into Layer 4
+    // (0-DoF static UI extracted by reflex2warp's paired-UI pass), while keeping exact vanilla
+    // UnifiedGlowMaterial intensity & occlusion on both the overlay and game back buffer!
+    internal sealed class HmdVisorCompositePass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class PassData
+        {
+            public Material Material;
+            public MaterialPropertyBlock Mpb;
+            public TextureHandle VisorHandle;
+        }
+
+        private static readonly int MainTexId = Shader.PropertyToID("_MainTex");
+        private static readonly int GlowTexId = Shader.PropertyToID("_GlowTex");
+        private static readonly int BlitScaleBiasId = Shader.PropertyToID("_BlitScaleBias");
+        private static readonly Vector4 IdentityScaleBias = new Vector4(1f, 1f, 0f, 0f);
+        private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
+        private readonly Action<string> _logInfo;
+        private RenderTexture _cachedRt;
+        private RTHandle _cachedHandle;
+        private bool _loggedActive;
+
+        public RenderTexture VisorTexture { get; set; }
+        public Material CompositeMaterial { get; set; }
+        public Action<MaterialPropertyBlock> WriteProps { get; set; }
+
+        public HmdVisorCompositePass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = (RenderPassEvent)((int)RenderPassEvent.AfterRendering + 4);
+        }
+
+        public void Dispose()
+        {
+            if (_cachedHandle != null)
+            {
+                _cachedHandle.Release();
+                _cachedHandle = null;
+            }
+            _cachedRt = null;
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            if (VisorTexture == null || !VisorTexture.IsCreated() || CompositeMaterial == null)
+                return;
+
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalResourceData resData = frameData.Get<UniversalResourceData>();
+            if (camData == null || resData == null || !camData.resolveFinalTarget)
+                return;
+
+            TextureHandle dst = resData.activeColorTexture.IsValid() ? resData.activeColorTexture : resData.cameraColor;
+            if (!dst.IsValid())
+                return;
+
+            if (!ReferenceEquals(_cachedRt, VisorTexture) || _cachedHandle == null)
+            {
+                if (_cachedHandle != null) _cachedHandle.Release();
+                _cachedRt = VisorTexture;
+                _cachedHandle = RTHandles.Alloc(VisorTexture);
+            }
+
+            TextureHandle visorHandle = renderGraph.ImportTexture(_cachedHandle);
+
+            _mpb.Clear();
+            WriteProps?.Invoke(_mpb);
+            _mpb.SetTexture(MainTexId, VisorTexture);
+            _mpb.SetTexture(GlowTexId, Texture2D.blackTexture);
+            _mpb.SetVector(BlitScaleBiasId, IdentityScaleBias);
+
+            using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass<PassData>("NoWarpHmdVisorComposite", out PassData data))
+            {
+                data.Material = CompositeMaterial;
+                data.Mpb = _mpb;
+                data.VisorHandle = visorHandle;
+                builder.UseTexture(data.VisorHandle, AccessFlags.Read);
+                builder.SetRenderAttachment(dst, 0, AccessFlags.ReadWrite);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (PassData d, RasterGraphContext ctx) =>
+                {
+                    if (d.Material == null) return;
+                    ctx.cmd.DrawProcedural(Matrix4x4.identity, d.Material, 0, MeshTopology.Triangles, 3, 1, d.Mpb);
+                });
+            }
+
+            if (!_loggedActive)
+            {
+                _loggedActive = true;
+                _logInfo?.Invoke($"V8.1 HmdVisorCompositePass active at AfterRendering+4: rt={VisorTexture.width}x{VisorTexture.height} mat='{CompositeMaterial.name}' shader='{(CompositeMaterial.shader != null ? CompositeMaterial.shader.name : "null")}' isBackBuf={resData.isActiveTargetBackBuffer}");
+            }
+        }
+    }
+}

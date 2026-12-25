@@ -1,0 +1,25 @@
+﻿# Build artifacts & outputs
+**/bin/
+**/obj/
+**/build/
+dist/
+test_obj/
+*.addon64
+*.dll
+*.exe
+*.ilk
+*.obj
+*.pdb
+*.lib
+*.exp
+*.log
+*.zip
+
+# Fetched third-party dependencies (MinHook, NVIDIA Streamline/NGX SDK headers)
+reflex2warp/deps/
+
+# Personal configs & IDE files
+*.cfg
+.vs/
+.vscode/
+.idea/

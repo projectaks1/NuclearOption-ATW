@@ -1,0 +1,16 @@
+# Build output
+/build/
+/bin/
+/dist/
+*.log
+
+# Fetched by build.bat (MinHook and NVIDIA's NGX SDK headers)
+/deps/
+
+# NVIDIA's runtime DLLs are never committed
+*.dll
+
+# IDE files
+/.vs/
+/.vscode/
+/out/
