@@ -73,7 +73,7 @@ Install these three prerequisites first:
 
 | Hotkey | Action |
 | :--- | :--- |
-| **F7** | Toggle Asynchronous Timewarp on / off (avoids F8 command/Jester conflict) |
+| **F7** | Toggle Asynchronous Timewarp on / off|
 | **F10** | Dump one frame's render-pass trace to `ReShade.log` (diagnostics) |
 | **F11** | Manual 360° sensitivity calibration (only needed if disabling the bridge) |
 | **Home** | Open ReShade menu → **Add-ons → Reflex2Warp** |
