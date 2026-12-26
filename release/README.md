@@ -67,6 +67,21 @@ Install these three prerequisites first:
    - **DLSS Frame Generation:** **Off** (recommended — ATW replaces Frame Generation for lower-latency cockpit reprojection)
 4. Enter any aircraft cockpit. You can verify ATW is active via **Home → Add-ons → Reflex2Warp** in ReShade.
 
+### Installing via NOMM (Nuclear Option Mod Manager)
+
+If you install this mod through **[NOMM](https://github.com/Combat787/NOMM)**:
+
+1. Install the three external [Prerequisites](#prerequisites-not-bundled) manually first (`NuclearOptionDLSS` v0.6.4, ReShade 6.9+ with full add-on support, and `nvngx_latewarp.dll`) — NOMM cannot install these automatically.
+2. NOMM extracts mod archives into `<Nuclear Option>\BepInEx\plugins\NuclearOptionWarpBridge\`, so `NuclearOptionWarpBridge.dll` loads automatically, while `reflex2warp.addon64`, `reflex2warp_input.exe`, and `Reflex2Warp.ini` remain inside that plugin folder.
+3. Because ReShade loads `.addon64` files from a single search directory (defaulting to `<Nuclear Option>\`), complete **one** of the following:
+   - **Option A (keeps updates/toggles managed by NOMM — if you have no other ReShade add-ons in `<Nuclear Option>\`):** Set ReShade's **Add-on search path** in **Home → Add-ons** (or in `<Nuclear Option>\ReShade.ini`) to:
+     ```ini
+     [ADDON]
+     AddonPath=.\BepInEx\plugins\NuclearOptionWarpBridge
+     ```
+     `reflex2warp.addon64` automatically locates `reflex2warp_input.exe` and `Reflex2Warp.ini` in its own directory.
+   - **Option B (works alongside other ReShade add-ons):** Copy `reflex2warp.addon64`, `reflex2warp_input.exe`, and `Reflex2Warp.ini` from `<Nuclear Option>\BepInEx\plugins\NuclearOptionWarpBridge\` into `<Nuclear Option>\` (next to `NuclearOption.exe`). Remember to re-copy those files when updating via NOMM.
+
 ---
 
 ## Hotkeys & Tuning
