@@ -1,4 +1,6 @@
 #include "input_client.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -145,6 +147,17 @@ bool InputClient::start() {
         mapping_ = nullptr;
         return false;
     }
+    if (existed && (shared_->magic != kInputMagic || shared_->version != kInputVersion)) {
+        // An older v1 helper mapping may exist across hot-reload: stop the old helper cleanly before reinitializing.
+        const DWORD old_pid = static_cast<DWORD>(shared_->helper_pid);
+        shared_->quit = 1;
+        if (old_pid) {
+            if (HANDLE op = OpenProcess(SYNCHRONIZE, FALSE, old_pid)) {
+                WaitForSingleObject(op, 250);
+                CloseHandle(op);
+            }
+        }
+    }
     if (!existed || shared_->magic != kInputMagic || shared_->version != kInputVersion) {
         ZeroMemory(shared_, sizeof(InputShared));
         shared_->version = kInputVersion;
@@ -250,6 +263,98 @@ void InputClient::poll() {
     } else {
         status_ = "waiting for the helper";
     }
+}
+
+namespace {
+
+bool read_ring_slot(const InputShared* shared, int64_t idx, InputRingSample& out) {
+    if (!shared || idx < 0) return false;
+    const InputRingSample& src = shared->ring[static_cast<uint32_t>(idx) & kInputRingMask];
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        const uint32_t s1 = static_cast<uint32_t>(ReadAcquire(reinterpret_cast<const volatile LONG*>(&src.seq)));
+        if (s1 == 0 || (s1 & 1u)) continue;
+        out.qpc = src.qpc;
+        out.x = src.x;
+        out.y = src.y;
+        out.travel_x = src.travel_x;
+        out.travel_y = src.travel_y;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = static_cast<uint32_t>(ReadNoFence(reinterpret_cast<const volatile LONG*>(&src.seq)));
+        if (s1 == s2) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool InputClient::mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled, double* out_tx, double* out_ty,
+                           int64_t* out_sample_qpc, bool interpolate) const {
+    if (sampled) *sampled = false;
+    if (!has_history()) return false;
+    const int64_t total = InterlockedCompareExchange64(const_cast<volatile int64_t*>(&shared_->ring_count), 0, 0);
+    if (total <= 0) return false;
+    const int64_t last_idx = total - 1;
+    const int64_t first_idx = std::max<int64_t>(0, total - int64_t(kInputRingSize) + 4);
+    InputRingSample first{}, last{};
+    if (!read_ring_slot(shared_, first_idx, first) || !read_ring_slot(shared_, last_idx, last)) return false;
+
+    const int64_t now = qpc_now();
+    // Because reflex2warp_input.exe pushes every WM_INPUT event immediately on arrival, any timestamp
+    // in [first.qpc, max(last.qpc, now)] is covered by exact hardware input history (stationary past last.qpc).
+    const int64_t covered_end = std::max(last.qpc, now);
+    if (sampled) *sampled = (qpc >= first.qpc && qpc <= covered_end);
+
+    auto emit = [&](int64_t sqpc, int64_t sx, int64_t sy, double tx, double ty) {
+        x = sx;
+        y = sy;
+        if (out_tx) *out_tx = tx;
+        if (out_ty) *out_ty = ty;
+        if (out_sample_qpc) *out_sample_qpc = sqpc;
+    };
+
+    if (qpc >= last.qpc) {
+        emit(std::min(qpc, covered_end), last.x, last.y, last.travel_x, last.travel_y);
+        return true;
+    }
+    if (qpc < first.qpc) {
+        emit(first.qpc, first.x, first.y, first.travel_x, first.travel_y);
+        return false;
+    }
+
+    int64_t lo = first_idx, hi = last_idx;
+    InputRingSample a = first, b = last;
+    while (hi - lo > 1) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        InputRingSample m{};
+        if (!read_ring_slot(shared_, mid, m)) break;
+        if (m.qpc <= qpc) {
+            lo = mid;
+            a = m;
+        } else {
+            hi = mid;
+            b = m;
+        }
+    }
+    if (!interpolate || qpc <= a.qpc || b.qpc <= a.qpc) {
+        emit(a.qpc, a.x, a.y, a.travel_x, a.travel_y);
+        return true;
+    }
+    // Across an idle pause (> 2 ms with zero WM_INPUT events), the mouse remained stationary at `a`
+    // until the new USB polling interval (~2 ms before `b.qpc`), avoiding smearing counts across idle gaps.
+    const int64_t max_step_ticks = std::max<int64_t>(1, qpc_freq() / 500);
+    const int64_t move_start = std::max(a.qpc, b.qpc - max_step_ticks);
+    if (qpc <= move_start) {
+        emit(qpc, a.x, a.y, a.travel_x, a.travel_y);
+        return true;
+    }
+    const double span = double(b.qpc - move_start);
+    const double t = span > 0.0 ? std::clamp(double(qpc - move_start) / span, 0.0, 1.0) : 0.0;
+    const int64_t ix = a.x + std::llround((double(b.x) - double(a.x)) * t);
+    const int64_t iy = a.y + std::llround((double(b.y) - double(a.y)) * t);
+    const double itx = a.travel_x + std::fabs(double(ix) - double(a.x));
+    const double ity = a.travel_y + std::fabs(double(iy) - double(a.y));
+    emit(qpc, ix, iy, itx, ity);
+    return true;
 }
 
 }  // namespace r2w

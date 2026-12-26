@@ -13,7 +13,7 @@ using UnityEngine.Rendering.Universal;
 namespace NuclearOptionWarpBridge
 {
     [DefaultExecutionOrder(-9999)]
-    [BepInPlugin("com.nuclearoption.warpbridge", "Nuclear Option Warp Bridge", "0.9.6")]
+    [BepInPlugin("com.nuclearoption.warpbridge", "Nuclear Option Warp Bridge", "0.9.7")]
     public sealed class WarpBridgePlugin : BaseUnityPlugin
     {
         private const float MaxAngularVelRadPerSec = 4.5f;
@@ -39,8 +39,10 @@ namespace NuclearOptionWarpBridge
         private static PostWorldHudCapturePass _postWorldHudPassStatic;
         private static AircraftHudCompositePass _aircraftHudPassStatic;
         private static HmdVisorCompositePass _hmdVisorPassStatic;
+        private static HudSplitRenderPass _hudSplitPassStatic;
         private static Camera _mainCamStatic;
         private static Camera _cockpitCamStatic;
+        private static Camera _hudOverlayCamStatic;
         private static volatile bool _inPlaneCockpitStatic;
         private static bool _loggedEnqueueErrStatic;
         private static bool _loggedCockpitMaskErrStatic;
@@ -86,63 +88,73 @@ namespace NuclearOptionWarpBridge
         private PostWorldHudCapturePass _postWorldHudPass;
         private AircraftHudCompositePass _aircraftHudPass;
         private HmdVisorCompositePass _hmdVisorPass;
+        private HudSplitRenderPass _hudSplitPass;
 
-        // V8 / V8.1: Visor-locked PhysicalHMDCenter (Layer 31) & Aircraft-locked PhysicalHUDCenter (Layer 30) split.
+        // V8 / V8.1 / v0.9.7: Visor-locked PhysicalHMDCenter (Layer 31) & Aircraft-locked PhysicalHUDCenter (Layer 30) split
+        // rendered via HudSplitRenderPass inside PhysicalHUDRoot.hudOverlayCamera's single cull & RenderGraph.
         private int _visorLayer = -1;
         private int _aircraftHudLayer = -1;
         private int _ownAirframeLayer = -1;
         private int _cockpitLayerIdx = 3;
         private int _hudLayerIdx = 9;
         private int _uiLayerIdx = 5;
-        private Camera _hmdVisorCam;
         private RenderTexture _hmdVisorRt;
         private Transform _lastHmdCenter;
         private int _lastHmdChildCount = -1;
         private int _lastHmdLayerRefreshFrame = -1000;
         private bool _loggedVisorSplit;
-        private bool _loggedVisorCamRender;
 
-        private Camera _aircraftHudCam;
         private RenderTexture _aircraftHudRt;
         private Transform _lastHudCenter;
         private int _lastHudChildCount = -1;
         private int _lastHudLayerRefreshFrame = -1000;
         private bool _loggedAircraftHudSplit;
-        private bool _loggedAircraftHudCamRender;
+        private int _hudRendererExcludedCamId = -1;
+        private int _hudRendererExcludedMask;
 
-        // Cached state to keep SyncHmdVisorSplit allocation-free and avoid redundant CopyFrom / Camera.allCameras calls.
+        // Cached state to keep SyncHmdVisorSplit allocation-free and avoid redundant Camera.allCameras array allocations.
         private int _lastVisorSyncFrame = -1;
         private int _lastAllCamerasCount = -1;
         private int _lastAllCamsScanFrame = -1000;
-        private Camera _lastCopiedAircraftHudSrc;
-        private Camera _lastCopiedVisorSrc;
+        private Camera[] _tempCameras = new Camera[32];
         private Component _cachedWritePropsHudRoot;
         private Action<MaterialPropertyBlock> _cachedWritePropsDelegate;
 
-        // V8.1: Own-aircraft render isolation (hides entire player airframe — all UnitParts, cockpit, canopy frames,
-        // dash bezels, emergency handles, fuselage, nose, wings, pylons, mounted ordnance — from mainCamera and
-        // renders it on cockpitCamRender into Layer 2).
+        // V8.1 / v0.9.7: Own-aircraft render isolation with collider-aware persistent visual isolation.
+        // Pure visual child meshes (no Collider, not UnitPart root) stay on Layer 29 persistently while attached in cockpit
+        // (eliminating ~80-85% of per-frame native GameObject.layer mutations), while Collider/UnitPart roots restore after
+        // cockpitCamRender every frame so FixedUpdate/Update physics raycasts see 100% vanilla layers.
         private struct CachedOwnRenderer
         {
             public Renderer Renderer;
+            public GameObject Go;
+            public int GoId;
             public UnitPart OwnerPart;
             public bool IsExteriorGlass;
+            public bool NeedsPerFrameRestore;
         }
         private struct SavedGoLayer
         {
             public GameObject Go;
+            public UnitPart OwnerPart;
             public int OrigLayer;
         }
         private readonly System.Collections.Generic.List<CachedOwnRenderer> _cachedOwnRenderers = new System.Collections.Generic.List<CachedOwnRenderer>(256);
         private readonly System.Collections.Generic.HashSet<int> _cachedOwnRendererIds = new System.Collections.Generic.HashSet<int>();
-        private readonly System.Collections.Generic.List<SavedGoLayer> _swappedOwnLayers = new System.Collections.Generic.List<SavedGoLayer>(256);
+        private readonly System.Collections.Generic.List<Renderer> _tempRendererList = new System.Collections.Generic.List<Renderer>(128);
+        private readonly System.Collections.Generic.Dictionary<int, bool> _exteriorGlassCache = new System.Collections.Generic.Dictionary<int, bool>(256);
+        private readonly System.Collections.Generic.List<SavedGoLayer> _swappedOwnLayers = new System.Collections.Generic.List<SavedGoLayer>(64);
         private readonly System.Collections.Generic.HashSet<int> _swappedGoIds = new System.Collections.Generic.HashSet<int>();
+        private readonly System.Collections.Generic.List<SavedGoLayer> _persistentOwnLayers = new System.Collections.Generic.List<SavedGoLayer>(256);
+        private readonly System.Collections.Generic.Dictionary<int, int> _persistentOrigLayerByGoId = new System.Collections.Generic.Dictionary<int, int>(256);
         private Component _cachedOwnUnit;
         private int _cachedOwnId = -1;
         private int _cachedOwnRefreshFrame = -1000;
         private bool _ownAircraftIsolated;
         private Camera _isolatedCockpitCam;
+        private float _savedCockpitNear = 0.01f;
         private float _savedCockpitFar = 5.0f;
+        private bool _cockpitNearOverridden;
         private int _lastLoggedOwnIsoId = -1;
         private int _cockpitRendererMaskPatchedId = -1;
         private GameObject _suppressedPixelVignette;
@@ -164,24 +176,13 @@ namespace NuclearOptionWarpBridge
         private static FieldInfo _hpSpawnedPrefabField;
         private static FieldInfo _hpTransformField;
         private static bool _ownAircraftReflectInit;
-        private static readonly FieldInfo _uacdRendererIndexField =
-            typeof(UniversalAdditionalCameraData).GetField("m_RendererIndex", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-
-        [DefaultExecutionOrder(10000)]
-        private sealed class HmdVisorLateSync : MonoBehaviour
-        {
-            public WarpBridgePlugin Owner;
-            private void LateUpdate()
-            {
-                if (Owner != null && (_splitVisorHmdStatic || (_fourLayerEnabledStatic && _splitAircraftHudStatic)))
-                    Owner.SyncHmdVisorSplit(null);
-            }
-        }
 
         // Cached static lookup for SceneSingleton<CameraStateManager>.i and private CameraCockpitState fields.
         private FieldInfo _csmSingletonField;
         private FieldInfo _cockpitPanField;
         private FieldInfo _cockpitTiltField;
+        private Func<CameraCockpitState, float> _cockpitPanGetter;
+        private Func<CameraCockpitState, float> _cockpitTiltGetter;
         private FieldInfo _cockpitPilotField;
         private FieldInfo _cockpitAircraftField;
         private FieldInfo _cockpitRbField;
@@ -250,11 +251,11 @@ namespace NuclearOptionWarpBridge
             _fourLayerCompositor.SettingChanged += (_, __) =>
             {
                 _fourLayerEnabledStatic = _fourLayerCompositor.Value;
-                if (!_fourLayerEnabledStatic) { EndOwnAircraftIsolation(); RestoreAircraftHudLayer(); }
+                if (!_fourLayerEnabledStatic) { EndOwnAircraftIsolation(restorePersistent: true); RestoreAircraftHudLayer(); }
                 _hudlessPass?.SetWarpFlightHud(_warpFlightHud.Value, _fourLayerEnabledStatic && _splitAircraftHudStatic);
             };
             _splitVisorHmd.SettingChanged += (_, __) => { _splitVisorHmdStatic = _splitVisorHmd.Value; if (!_splitVisorHmdStatic) RestoreHmdCenterLayer(); };
-            _separateOwnAircraft.SettingChanged += (_, __) => { _separateOwnAircraftStatic = _separateOwnAircraft.Value; if (!_separateOwnAircraftStatic) EndOwnAircraftIsolation(); };
+            _separateOwnAircraft.SettingChanged += (_, __) => { _separateOwnAircraftStatic = _separateOwnAircraft.Value; if (!_separateOwnAircraftStatic) EndOwnAircraftIsolation(restorePersistent: true); };
             _splitAircraftHud.SettingChanged += (_, __) =>
             {
                 _splitAircraftHudStatic = _splitAircraftHud.Value;
@@ -284,6 +285,8 @@ namespace NuclearOptionWarpBridge
             _aircraftHudPassStatic = _aircraftHudPass;
             _hmdVisorPass = new HmdVisorCompositePass(msg => _log.LogInfo(msg));
             _hmdVisorPassStatic = _hmdVisorPass;
+            _hudSplitPass = new HudSplitRenderPass(msg => _log.LogInfo(msg));
+            _hudSplitPassStatic = _hudSplitPass;
             _hudlessFlipY.SettingChanged += (_, __) =>
             {
                 if (_hudlessPass != null) _hudlessPass.FlipY = _hudlessFlipY.Value;
@@ -304,6 +307,8 @@ namespace NuclearOptionWarpBridge
 
             _cockpitPanField = typeof(CameraCockpitState).GetField("panView", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             _cockpitTiltField = typeof(CameraCockpitState).GetField("tiltView", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            _cockpitPanGetter = CreateFieldGetter<CameraCockpitState, float>(_cockpitPanField);
+            _cockpitTiltGetter = CreateFieldGetter<CameraCockpitState, float>(_cockpitTiltField);
             _cockpitPilotField = typeof(CameraCockpitState).GetField("pilot", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             _cockpitAircraftField = typeof(CameraCockpitState).GetField("aircraft", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
             _cockpitRbField = typeof(CameraCockpitState).GetField("cockpitRB", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
@@ -368,7 +373,25 @@ namespace NuclearOptionWarpBridge
             RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
             ApplyFrameCap();
-            _log.LogInfo($"Nuclear Option Warp Bridge v0.9.6 (4-Layer ATW + 3D Cockpit Env + Cockpit-Only Gating) initialized. SHM={NoWarpConstants.SharedMemoryName}, Ring={NoWarpConstants.RingSharedMemoryName} ({NoWarpConstants.RingSlots}x{NoWarpConstants.ExpectedRingSlotSize}B), QPC={_writer.QpcFrequency} Hz, TargetBaseFps={_targetBaseFpsStatic}, HudlessFlipY={_hudlessFlipY.Value}, FpsIndepLook={_fpsIndependentLookStatic}, WarpFlightHud={_warpFlightHud.Value}, ReduceCanopyGlare={_reduceCanopyGlare.Value}, FourLayer={_fourLayerEnabledStatic}, SplitVisorHmd={_splitVisorHmdStatic}, SeparateOwnAircraft={_separateOwnAircraftStatic}, SplitAircraftHud={_splitAircraftHudStatic}.");
+            _log.LogInfo($"Nuclear Option Warp Bridge v0.9.7 (Single-Cull 4-Layer ATW + 3D Cockpit Env + UCAV Isolation) initialized. SHM={NoWarpConstants.SharedMemoryName}, Ring={NoWarpConstants.RingSharedMemoryName} ({NoWarpConstants.RingSlots}x{NoWarpConstants.ExpectedRingSlotSize}B), QPC={_writer.QpcFrequency} Hz, TargetBaseFps={_targetBaseFpsStatic}, HudlessFlipY={_hudlessFlipY.Value}, FpsIndepLook={_fpsIndependentLookStatic}, WarpFlightHud={_warpFlightHud.Value}, ReduceCanopyGlare={_reduceCanopyGlare.Value}, FourLayer={_fourLayerEnabledStatic}, SplitVisorHmd={_splitVisorHmdStatic}, SeparateOwnAircraft={_separateOwnAircraftStatic}, SplitAircraftHud={_splitAircraftHudStatic}.");
+        }
+
+        private static Func<TTarget, TField> CreateFieldGetter<TTarget, TField>(FieldInfo field) where TTarget : class
+        {
+            if (field == null || field.FieldType != typeof(TField)) return null;
+            try
+            {
+                var dm = new DynamicMethod($"Get_{typeof(TTarget).Name}_{field.Name}", typeof(TField), new[] { typeof(TTarget) }, typeof(TTarget), true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ret);
+                return (Func<TTarget, TField>)dm.CreateDelegate(typeof(Func<TTarget, TField>));
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private void Start()
@@ -577,12 +600,18 @@ namespace NuclearOptionWarpBridge
             _inPlaneCockpitStatic = false;
             _mainCamStatic = null;
             _cockpitCamStatic = null;
+            _hudOverlayCamStatic = null;
             _hasPrevSample = false;
             _smoothedCamOmega = Vector3.zero;
-            if (_ownAircraftIsolated) EndOwnAircraftIsolation();
-            if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
+            if (_ownAircraftIsolated || _persistentOwnLayers.Count > 0) EndOwnAircraftIsolation(restorePersistent: true);
+            if (_hudSplitPass != null)
+            {
+                _hudSplitPass.AircraftHudTarget = null;
+                _hudSplitPass.AircraftHudLayerMask = 0;
+                _hudSplitPass.VisorTarget = null;
+                _hudSplitPass.VisorLayerMask = 0;
+            }
             if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
-            if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
             if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
             RestorePixelVignetteIfSuppressed();
             if (_writer == null || !_writer.IsOpen) return;
@@ -650,7 +679,7 @@ namespace NuclearOptionWarpBridge
             RestorePixelVignetteIfSuppressed();
             RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
-            EndOwnAircraftIsolation();
+            EndOwnAircraftIsolation(restorePersistent: true);
 
             if (_harmony != null)
             {
@@ -667,31 +696,28 @@ namespace NuclearOptionWarpBridge
             _postWorldHudPassStatic = null;
             _aircraftHudPassStatic = null;
             _hmdVisorPassStatic = null;
+            _hudSplitPassStatic = null;
             _mainCamStatic = null;
             _cockpitCamStatic = null;
+            _hudOverlayCamStatic = null;
             RestoreHmdCenterLayer();
             RestoreAircraftHudLayer();
-            if (_hmdVisorCam != null)
-            {
-                UnityEngine.Object.Destroy(_hmdVisorCam.gameObject);
-                _hmdVisorCam = null;
-            }
             if (_hmdVisorRt != null)
             {
                 _hmdVisorRt.Release();
                 UnityEngine.Object.Destroy(_hmdVisorRt);
                 _hmdVisorRt = null;
             }
-            if (_aircraftHudCam != null)
-            {
-                UnityEngine.Object.Destroy(_aircraftHudCam.gameObject);
-                _aircraftHudCam = null;
-            }
             if (_aircraftHudRt != null)
             {
                 _aircraftHudRt.Release();
                 UnityEngine.Object.Destroy(_aircraftHudRt);
                 _aircraftHudRt = null;
+            }
+            if (_hudSplitPass != null)
+            {
+                _hudSplitPass.Dispose();
+                _hudSplitPass = null;
             }
             if (_hudlessPass != null)
             {
@@ -766,20 +792,10 @@ namespace NuclearOptionWarpBridge
                 return;
             }
 
-            // V8 / V8.1: Sync HMD visor split (Layer 31) & Aircraft HUD split (Layer 30) before HUDOverlayCamera renders,
-            // strictly only while inside a live aircraft cockpit.
+            // v0.9.7: Sync HMD visor split (Layer 31) & Aircraft HUD split (Layer 30) right before HUDOverlayCamera culls,
+            // rendering all three HUD layers inside HUDOverlayCamera's single Cull & RenderGraph (0 extra URP Cameras!).
             if (_inPlaneCockpitStatic && (_splitVisorHmdStatic || (_fourLayerEnabledStatic && _splitAircraftHudStatic)))
             {
-                if (_hmdVisorCam != null && ReferenceEquals(camera, _hmdVisorCam) && !_loggedVisorCamRender)
-                {
-                    _loggedVisorCamRender = true;
-                    _log?.LogInfo($"V8 NoWarpHmdVisorCamera rendered! mask=0x{_hmdVisorCam.cullingMask:X} depth={_hmdVisorCam.depth:F1} fov={_hmdVisorCam.fieldOfView:F1} rt={(_hmdVisorCam.targetTexture != null ? _hmdVisorCam.targetTexture.name : "null")}");
-                }
-                if (_aircraftHudCam != null && ReferenceEquals(camera, _aircraftHudCam) && !_loggedAircraftHudCamRender)
-                {
-                    _loggedAircraftHudCamRender = true;
-                    _log?.LogInfo($"V8.1 NoWarpAircraftHudCamera rendered! mask=0x{_aircraftHudCam.cullingMask:X} depth={_aircraftHudCam.depth:F2} fov={_aircraftHudCam.fieldOfView:F1} rt={(_aircraftHudCam.targetTexture != null ? _aircraftHudCam.targetTexture.name : "null")}");
-                }
                 SyncHmdVisorSplit(camera);
             }
 
@@ -831,7 +847,7 @@ namespace NuclearOptionWarpBridge
                         if (_lastLoggedUcavId != aid)
                         {
                             _lastLoggedUcavId = aid;
-                            _log?.LogInfo($"V9.6 Q-4D/UCAV mechanical cockpit detected ('{followAc.name}'): suppressed FlightHud.pixelVignette & skipped own-airframe isolation so camera is unclipped.");
+                            _log?.LogInfo($"v0.9.7 Q-4D/UCAV mechanical cockpit detected ('{followAc.name}'): suppressed FlightHud.pixelVignette & matched cockpitCam nearClipPlane={mainCam.nearClipPlane:F2}m.");
                         }
                     }
                 }
@@ -846,16 +862,17 @@ namespace NuclearOptionWarpBridge
             _mainCamStatic = mainCam;
             _cockpitCamStatic = (csm.cockpitCamRender != null && csm.cockpitCamRender.enabled) ? csm.cockpitCamRender : null;
 
-            // V8.1: Hide player's entire own aircraft from mainCamera and draw it on cockpitCamRender for manned aircraft.
-            // V9.6: Skip own-airframe isolation on uncrewed UCAVs (Q-4D Hammerhead, mechanical pilot) so its exterior nose
-            // sensor camera stays 100% vanilla and unclipped!
-            if (_fourLayerEnabledStatic && _separateOwnAircraftStatic && !isMechanicalPilot && _cockpitCamStatic != null)
+            // V8.1 / v0.9.7: Hide player's entire own aircraft from mainCamera and draw it on cockpitCamRender.
+            // On uncrewed UCAVs (Q-4D Hammerhead, mechanical pilot), match cockpitCam.nearClipPlane to mainCam.nearClipPlane
+            // (0.20m) so the exterior nose cone around the sensor stays clipped identically to vanilla while wings, fuselage,
+            // and weapons (>= 0.20m) isolate cleanly into Layer 2 without 6-DoF WorldDepth tearing or stutter!
+            if (_fourLayerEnabledStatic && _separateOwnAircraftStatic && _cockpitCamStatic != null)
             {
-                BeginOwnAircraftIsolation(mainCam, _cockpitCamStatic, csm);
+                BeginOwnAircraftIsolation(mainCam, _cockpitCamStatic, csm, isMechanicalPilot);
             }
-            else if (_ownAircraftIsolated)
+            else if (_ownAircraftIsolated || _persistentOwnLayers.Count > 0)
             {
-                EndOwnAircraftIsolation();
+                EndOwnAircraftIsolation(restorePersistent: true);
             }
 
             // V7.2 / V9.1: Tame harsh specular sunlight reflections on transparent canopy glass meshes once per aircraft spawn.
@@ -887,8 +904,10 @@ namespace NuclearOptionWarpBridge
             bool pilotDead = false;
             if (csm.cockpitState != null && csm.currentState == csm.cockpitState)
             {
-                if (_cockpitPanField != null) headPan = (float)_cockpitPanField.GetValue(csm.cockpitState);
-                if (_cockpitTiltField != null) headTilt = (float)_cockpitTiltField.GetValue(csm.cockpitState);
+                if (_cockpitPanGetter != null) headPan = _cockpitPanGetter(csm.cockpitState);
+                else if (_cockpitPanField != null) headPan = (float)_cockpitPanField.GetValue(csm.cockpitState);
+                if (_cockpitTiltGetter != null) headTilt = _cockpitTiltGetter(csm.cockpitState);
+                else if (_cockpitTiltField != null) headTilt = (float)_cockpitTiltField.GetValue(csm.cockpitState);
             }
             bool panTiltChanged = _hasPrevSample &&
                                   (Mathf.Abs(headPan - _prevHeadPan) > HeadMoveThresholdDeg ||
@@ -1352,6 +1371,56 @@ namespace NuclearOptionWarpBridge
             return _ownAirframeLayer;
         }
 
+        private void EnsureRendererExcludesLayers(Camera cam, int excludeMask, string tag)
+        {
+            try
+            {
+                if (cam == null || excludeMask == 0) return;
+                int camId = cam.GetInstanceID();
+                if (_hudRendererExcludedCamId == camId && _hudRendererExcludedMask == excludeMask)
+                    return;
+                var uacd = cam.GetUniversalAdditionalCameraData();
+                ScriptableRenderer sr = uacd != null ? uacd.scriptableRenderer : null;
+                if (sr == null) return;
+                string rinfo = sr.GetType().Name;
+                var flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                foreach (FieldInfo fi in sr.GetType().GetFields(flags))
+                {
+                    if (fi.Name.IndexOf("DrawOpaque", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fi.Name.IndexOf("DrawTransparent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fi.Name.IndexOf("m_RenderOpaque", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fi.Name.IndexOf("m_RenderTransparent", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fi.Name.IndexOf("m_DepthPrepass", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        fi.Name.IndexOf("m_DepthNormalPrepass", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        object passObj = fi.GetValue(sr);
+                        if (passObj != null)
+                        {
+                            FieldInfo fsField = passObj.GetType().GetField("m_FilteringSettings", flags);
+                            if (fsField != null)
+                            {
+                                object boxedFs = fsField.GetValue(passObj);
+                                if (boxedFs is FilteringSettings fs)
+                                {
+                                    int lm = fs.layerMask;
+                                    if ((lm & excludeMask) != 0)
+                                    {
+                                        fs.layerMask = lm & ~excludeMask;
+                                        fsField.SetValue(passObj, fs);
+                                        rinfo += $" {fi.Name}.lm=0x{fs.layerMask:X}";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _hudRendererExcludedCamId = camId;
+                _hudRendererExcludedMask = excludeMask;
+                _log?.LogInfo($"{tag} excluded split HUD mask 0x{excludeMask:X} from built-in passes: {rinfo}");
+            }
+            catch (Exception ex) { _log?.LogWarning($"{tag} renderer mask exclude err: {ex.Message}"); }
+        }
+
         private void EnsureRendererIncludesLayer(Camera cam, int layer, string tag)
         {
             try
@@ -1463,7 +1532,11 @@ namespace NuclearOptionWarpBridge
             _lastHmdChildCount = -1;
             _lastDockAppsInVisor = false;
             _lastDockAppsCount = -1;
-            if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
+            if (_hudSplitPass != null)
+            {
+                _hudSplitPass.VisorTarget = null;
+                _hudSplitPass.VisorLayerMask = 0;
+            }
             if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
         }
 
@@ -1479,7 +1552,11 @@ namespace NuclearOptionWarpBridge
             _lastHudCenter = null;
             _lastHudChildCount = -1;
             _lastDockAppsCount = -1;
-            if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
+            if (_hudSplitPass != null)
+            {
+                _hudSplitPass.AircraftHudTarget = null;
+                _hudSplitPass.AircraftHudLayerMask = 0;
+            }
             if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
         }
 
@@ -1520,16 +1597,27 @@ namespace NuclearOptionWarpBridge
             catch { }
         }
 
+        private void ClearSplitHudTargets()
+        {
+            _hudOverlayCamStatic = null;
+            if (_hudSplitPass != null)
+            {
+                _hudSplitPass.AircraftHudTarget = null;
+                _hudSplitPass.AircraftHudLayerMask = 0;
+                _hudSplitPass.VisorTarget = null;
+                _hudSplitPass.VisorLayerMask = 0;
+            }
+            if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
+            if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
+        }
+
         private void SyncHmdVisorSplit(Camera activeCamera)
         {
             try
             {
                 if (!_inPlaneCockpitStatic)
                 {
-                    if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
-                    if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
-                    if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
-                    if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
+                    ClearSplitHudTargets();
                     return;
                 }
                 EnsurePhysicalHudReflection();
@@ -1539,37 +1627,25 @@ namespace NuclearOptionWarpBridge
                 Component hudRoot = _physHudSingletonField.GetValue(null) as Component;
                 if (hudRoot == null || !hudRoot.gameObject.activeInHierarchy)
                 {
-                    if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
-                    if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
-                    if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
-                    if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
+                    ClearSplitHudTargets();
                     return;
                 }
 
                 Camera hudCam = _physHudOverlayCamProp.GetValue(hudRoot, null) as Camera;
                 if (hudCam == null || !hudCam.enabled)
                 {
-                    if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
-                    if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
-                    if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
-                    if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
+                    ClearSplitHudTargets();
                     return;
                 }
 
-                // Called from LateUpdate (activeCamera == null, AFTER PhysicalHUDRoot.LateUpdate) OR
-                // right when HUDOverlayCamera starts rendering.
                 if (activeCamera != null && !ReferenceEquals(activeCamera, hudCam))
                     return;
 
-                // Fast pose-only sync when already synced earlier this frame (e.g. LateUpdate -> beginCameraRendering).
                 int curFrame = Time.frameCount;
-                if (activeCamera != null && _lastVisorSyncFrame == curFrame)
-                {
-                    SyncCameraTransformAndProjection(_aircraftHudCam, hudCam);
-                    SyncCameraTransformAndProjection(_hmdVisorCam, hudCam);
+                if (_lastVisorSyncFrame == curFrame)
                     return;
-                }
                 _lastVisorSyncFrame = curFrame;
+                _hudOverlayCamStatic = hudCam;
 
                 bool doVisor = _splitVisorHmdStatic && _physHudHmdCenterProp != null;
                 bool doAcHud = _fourLayerEnabledStatic && _splitAircraftHudStatic && (_physHudCenterCtrlProp != null || _physHudCenterProp != null);
@@ -1578,25 +1654,34 @@ namespace NuclearOptionWarpBridge
                 int acLayer = FindUnusedAircraftHudLayer();
                 int vBit = 1 << vLayer;
                 int acBit = 1 << acLayer;
+                int splitMask = (doVisor ? vBit : 0) | (doAcHud ? acBit : 0);
 
+                // Exclude Layers 30 & 31 from all OTHER cameras without allocating Camera.allCameras[] arrays.
                 int camCount = Camera.allCamerasCount;
-                if (camCount != _lastAllCamerasCount || (curFrame - _lastAllCamsScanFrame) >= 60)
+                if (camCount != _lastAllCamerasCount || (curFrame - _lastAllCamsScanFrame) >= 180)
                 {
                     _lastAllCamerasCount = camCount;
                     _lastAllCamsScanFrame = curFrame;
-                    Camera[] allCams = Camera.allCameras;
-                    for (int i = 0; i < allCams.Length; i++)
+                    if (_tempCameras.Length < camCount)
+                        _tempCameras = new Camera[Math.Max(camCount + 8, _tempCameras.Length * 2)];
+                    int fetched = Camera.GetAllCameras(_tempCameras);
+                    for (int i = 0; i < fetched; i++)
                     {
-                        Camera c = allCams[i];
-                        if (c == null) continue;
-                        if (doVisor && !ReferenceEquals(c, _hmdVisorCam) && (c.cullingMask & vBit) != 0)
-                            c.cullingMask &= ~vBit;
-                        if (doAcHud && !ReferenceEquals(c, _aircraftHudCam) && (c.cullingMask & acBit) != 0)
-                            c.cullingMask &= ~acBit;
+                        Camera c = _tempCameras[i];
+                        _tempCameras[i] = null;
+                        if (c == null || ReferenceEquals(c, hudCam)) continue;
+                        if ((c.cullingMask & (vBit | acBit)) != 0)
+                            c.cullingMask &= ~(vBit | acBit);
                     }
                 }
-                if (doVisor && (hudCam.cullingMask & vBit) != 0) hudCam.cullingMask &= ~vBit;
-                if (doAcHud && (hudCam.cullingMask & acBit) != 0) hudCam.cullingMask &= ~acBit;
+
+                // v0.9.7: Permanently exclude Layers 30 & 31 from UniversalRenderer's built-in DrawObjectsPass filtering
+                // so HUD_UnifiedCore_RT still receives ONLY Layer 9, while hudCam.cullingMask INCLUDES splitMask so one
+                // single ScriptableRenderContext.Cull on hudCam feeds both Layer 9 and HudSplitRenderPass (Layers 30 & 31)!
+                EnsureRendererExcludesLayers(hudCam, vBit | acBit, "v0.9.7 HudSplit");
+                int wantHudCull = (hudCam.cullingMask & ~(vBit | acBit)) | (1 << _hudLayerIdx) | splitMask;
+                if (hudCam.cullingMask != wantHudCull)
+                    hudCam.cullingMask = wantHudCull;
 
                 RenderTexture refRt = _physHudRtProp != null ? _physHudRtProp.GetValue(hudRoot, null) as RenderTexture : null;
                 int w = (refRt != null && refRt.width > 0) ? refRt.width : Screen.width;
@@ -1626,10 +1711,6 @@ namespace NuclearOptionWarpBridge
                 }
 
                 bool refreshedHudCenter = false;
-                // 1. V8.1: Aircraft-locked PhysicalHUDCenter (compass tape, pitch ladder/attitude indicator, waterline,
-                //    virtual joystick, nose apps) -> Layer 30.
-                //    CRITICAL: PhysicalHUDRoot.HUDCenter returns ReticleMountPoint (a child!), NOT PhysicalHUDCenter's
-                //    root transform! Use HUDCenterController.transform so compass + pitch ladder are included!
                 if (doAcHud)
                 {
                     Component hudCtrl = _physHudCenterCtrlProp != null ? _physHudCenterCtrlProp.GetValue(hudRoot, null) as Component : null;
@@ -1638,7 +1719,7 @@ namespace NuclearOptionWarpBridge
                     {
                         if (!ReferenceEquals(hudCenter, _lastHudCenter) ||
                             hudCenter.childCount != _lastHudChildCount ||
-                            (curFrame - _lastHudLayerRefreshFrame) >= 60)
+                            (curFrame - _lastHudLayerRefreshFrame) >= 180)
                         {
                             SetLayerRecursive(hudCenter, acLayer);
                             ApplyAllAppsLayer(acLayer);
@@ -1656,7 +1737,7 @@ namespace NuclearOptionWarpBridge
                                 _aircraftHudRt.Release();
                                 UnityEngine.Object.Destroy(_aircraftHudRt);
                             }
-                            _aircraftHudRt = new RenderTexture(w, h, 16, fmt)
+                            _aircraftHudRt = new RenderTexture(w, h, 0, fmt)
                             {
                                 name = "NoWarpAircraftHudRT",
                                 hideFlags = HideFlags.HideAndDontSave,
@@ -1667,36 +1748,17 @@ namespace NuclearOptionWarpBridge
                             _aircraftHudRt.Create();
                         }
 
-                        if (_aircraftHudCam == null)
-                        {
-                            var go = new GameObject("NoWarpAircraftHudCamera") { hideFlags = HideFlags.HideAndDontSave };
-                            _aircraftHudCam = go.AddComponent<Camera>();
-                            _lastCopiedAircraftHudSrc = null;
-                            ConfigureAuxHudCamera(_aircraftHudCam);
-                            _log?.LogInfo($"V8.1 Created NoWarpAircraftHudCamera (Renderer 0, layer={acLayer})");
-                        }
-
-                        if (!ReferenceEquals(_lastCopiedAircraftHudSrc, hudCam))
-                        {
-                            _aircraftHudCam.CopyFrom(hudCam);
-                            ConfigureAuxHudCamera(_aircraftHudCam);
-                            _lastCopiedAircraftHudSrc = hudCam;
-                        }
-                        SyncCameraTransformAndProjection(_aircraftHudCam, hudCam);
-                        _aircraftHudCam.clearFlags = CameraClearFlags.SolidColor;
-                        _aircraftHudCam.backgroundColor = Color.clear;
-                        _aircraftHudCam.cullingMask = acBit;
-                        _aircraftHudCam.depth = hudCam.depth + 0.05f;
-                        _aircraftHudCam.targetTexture = _aircraftHudRt;
-                        _aircraftHudCam.enabled = true;
-
                         if (!_loggedAircraftHudSplit)
                         {
-                            EnsureRendererIncludesLayer(_aircraftHudCam, acLayer, "V8.1 AircraftHud");
                             _loggedAircraftHudSplit = true;
-                            _log?.LogInfo($"V8.1 Aircraft HUD Split active: layer={acLayer} hudCenter='{hudCenter.name}' rt={w}x{h} (World Markers stay on Layer {_hudLayerIdx})");
+                            _log?.LogInfo($"v0.9.7 Single-Cull Aircraft HUD Split active: layer={acLayer} hudCenter='{hudCenter.name}' rt={w}x{h} (0 extra URP cameras)");
                         }
 
+                        if (_hudSplitPass != null)
+                        {
+                            _hudSplitPass.AircraftHudTarget = _aircraftHudRt;
+                            _hudSplitPass.AircraftHudLayerMask = acBit;
+                        }
                         if (_aircraftHudPass != null)
                         {
                             _aircraftHudPass.HudTexture = _aircraftHudRt;
@@ -1704,14 +1766,18 @@ namespace NuclearOptionWarpBridge
                             _aircraftHudPass.WriteProps = writeProps;
                         }
                     }
+                    else
+                    {
+                        if (_hudSplitPass != null) { _hudSplitPass.AircraftHudTarget = null; _hudSplitPass.AircraftHudLayerMask = 0; }
+                        if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
+                    }
                 }
                 else
                 {
-                    if (_aircraftHudCam != null) _aircraftHudCam.enabled = false;
+                    if (_hudSplitPass != null) { _hudSplitPass.AircraftHudTarget = null; _hudSplitPass.AircraftHudLayerMask = 0; }
                     if (_aircraftHudPass != null) _aircraftHudPass.HudTexture = null;
                 }
 
-                // 2. V8: Visor-locked PhysicalHMDCenter (Layer 31) + dynamic dockableApps routing.
                 if (doVisor)
                 {
                     Transform hmdCenter = _physHudHmdCenterProp.GetValue(hudRoot, null) as Transform;
@@ -1719,7 +1785,7 @@ namespace NuclearOptionWarpBridge
                     {
                         if (!ReferenceEquals(hmdCenter, _lastHmdCenter) ||
                             hmdCenter.childCount != _lastHmdChildCount ||
-                            (curFrame - _lastHmdLayerRefreshFrame) >= 60)
+                            (curFrame - _lastHmdLayerRefreshFrame) >= 180)
                         {
                             SetLayerRecursive(hmdCenter, vLayer);
                             _lastHmdCenter = hmdCenter;
@@ -1727,7 +1793,6 @@ namespace NuclearOptionWarpBridge
                             _lastHmdLayerRefreshFrame = curFrame;
                         }
 
-                        // Route dockableApps: >= 0.5 -> Visor Layer 31 (0-DoF), < 0.5 -> Aircraft HUD Layer 30 (to_drawn_head) or Layer 9.
                         if (_appMgrSingletonField != null && _appMgrDockProgressField != null && _appMgrDockableAppsField != null)
                         {
                             object appMgr = _appMgrSingletonField.GetValue(null);
@@ -1759,7 +1824,7 @@ namespace NuclearOptionWarpBridge
                                 _hmdVisorRt.Release();
                                 UnityEngine.Object.Destroy(_hmdVisorRt);
                             }
-                            _hmdVisorRt = new RenderTexture(w, h, 16, fmt)
+                            _hmdVisorRt = new RenderTexture(w, h, 0, fmt)
                             {
                                 name = "NoWarpHmdVisorRT",
                                 hideFlags = HideFlags.HideAndDontSave,
@@ -1770,44 +1835,17 @@ namespace NuclearOptionWarpBridge
                             _hmdVisorRt.Create();
                         }
 
-                        if (_hmdVisorCam == null)
-                        {
-                            var go = new GameObject("NoWarpHmdVisorCamera") { hideFlags = HideFlags.HideAndDontSave };
-                            _hmdVisorCam = go.AddComponent<Camera>();
-                            _lastCopiedVisorSrc = null;
-                            var syncer = go.AddComponent<HmdVisorLateSync>();
-                            syncer.Owner = this;
-                            var srcData = hudCam.GetUniversalAdditionalCameraData();
-                            int hudRIdx = -1;
-                            if (srcData != null && _uacdRendererIndexField != null)
-                            {
-                                try { hudRIdx = (int)_uacdRendererIndexField.GetValue(srcData); } catch { }
-                            }
-                            ConfigureAuxHudCamera(_hmdVisorCam);
-                            _log?.LogInfo($"V8 Created NoWarpHmdVisorCamera (using default Renderer 0; hudCam m_RendererIndex={hudRIdx})");
-                        }
-
-                        if (!ReferenceEquals(_lastCopiedVisorSrc, hudCam))
-                        {
-                            _hmdVisorCam.CopyFrom(hudCam);
-                            ConfigureAuxHudCamera(_hmdVisorCam);
-                            _lastCopiedVisorSrc = hudCam;
-                        }
-                        SyncCameraTransformAndProjection(_hmdVisorCam, hudCam);
-                        _hmdVisorCam.clearFlags = CameraClearFlags.SolidColor;
-                        _hmdVisorCam.backgroundColor = Color.clear;
-                        _hmdVisorCam.cullingMask = vBit;
-                        _hmdVisorCam.depth = hudCam.depth + 0.1f;
-                        _hmdVisorCam.targetTexture = _hmdVisorRt;
-                        _hmdVisorCam.enabled = true;
-
                         if (!_loggedVisorSplit)
                         {
-                            EnsureRendererIncludesLayer(_hmdVisorCam, vLayer, "V8 Visor");
                             _loggedVisorSplit = true;
-                            _log?.LogInfo($"V8 HMD Visor Split active: layer={vLayer} hmdCenter='{hmdCenter.name}' rt={w}x{h} hudCamDepth={hudCam.depth:F1}");
+                            _log?.LogInfo($"v0.9.7 Single-Cull HMD Visor Split active: layer={vLayer} hmdCenter='{hmdCenter.name}' rt={w}x{h} (0 extra URP cameras)");
                         }
 
+                        if (_hudSplitPass != null)
+                        {
+                            _hudSplitPass.VisorTarget = _hmdVisorRt;
+                            _hudSplitPass.VisorLayerMask = vBit;
+                        }
                         if (_hmdVisorPass != null)
                         {
                             _hmdVisorPass.VisorTexture = _hmdVisorRt;
@@ -1815,48 +1853,22 @@ namespace NuclearOptionWarpBridge
                             _hmdVisorPass.WriteProps = writeProps;
                         }
                     }
+                    else
+                    {
+                        if (_hudSplitPass != null) { _hudSplitPass.VisorTarget = null; _hudSplitPass.VisorLayerMask = 0; }
+                        if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
+                    }
                 }
                 else
                 {
-                    if (_hmdVisorCam != null) _hmdVisorCam.enabled = false;
+                    if (_hudSplitPass != null) { _hudSplitPass.VisorTarget = null; _hudSplitPass.VisorLayerMask = 0; }
                     if (_hmdVisorPass != null) _hmdVisorPass.VisorTexture = null;
                 }
             }
             catch (Exception ex)
             {
-                _log?.LogWarning($"V8.1 SyncHmdVisorSplit failed: {ex.Message}");
+                _log?.LogWarning($"v0.9.7 SyncHmdVisorSplit failed: {ex.Message}");
             }
-        }
-
-        private static void ConfigureAuxHudCamera(Camera cam)
-        {
-            if (cam == null) return;
-            cam.allowMSAA = false;
-            cam.useOcclusionCulling = false;
-            var dstData = cam.GetUniversalAdditionalCameraData();
-            if (dstData != null)
-            {
-                dstData.renderType = CameraRenderType.Base;
-                dstData.renderPostProcessing = false;
-                dstData.antialiasing = AntialiasingMode.None;
-                dstData.renderShadows = false;
-                dstData.requiresColorOption = CameraOverrideOption.Off;
-                dstData.requiresDepthOption = CameraOverrideOption.Off;
-                dstData.stopNaN = false;
-                dstData.dithering = false;
-            }
-        }
-
-        private static void SyncCameraTransformAndProjection(Camera dst, Camera src)
-        {
-            if (dst == null || !dst.enabled || src == null) return;
-            dst.transform.SetPositionAndRotation(src.transform.position, src.transform.rotation);
-            dst.fieldOfView = src.fieldOfView;
-            dst.nearClipPlane = src.nearClipPlane;
-            dst.farClipPlane = src.farClipPlane;
-            dst.aspect = src.aspect;
-            dst.orthographic = src.orthographic;
-            if (src.orthographic) dst.orthographicSize = src.orthographicSize;
         }
 
         private static void EnsureOwnAircraftReflection(Type aircraftType)
@@ -1920,20 +1932,36 @@ namespace NuclearOptionWarpBridge
             if (ownerPart != null && ownerPart.IsDetached()) return;
             int id = r.GetInstanceID();
             if (_cachedOwnRendererIds.Add(id))
+            {
+                if (!_exteriorGlassCache.TryGetValue(id, out bool isExtGlass))
+                {
+                    isExtGlass = IsExteriorTransparentGlass(r);
+                    _exteriorGlassCache[id] = isExtGlass;
+                }
+                GameObject go = r.gameObject;
+                bool needsRestore = go.GetComponent<Collider>() != null ||
+                                    (ownerPart != null && ReferenceEquals(go, ownerPart.gameObject));
                 _cachedOwnRenderers.Add(new CachedOwnRenderer
                 {
                     Renderer = r,
+                    Go = go,
+                    GoId = go.GetInstanceID(),
                     OwnerPart = ownerPart,
-                    IsExteriorGlass = IsExteriorTransparentGlass(r)
+                    IsExteriorGlass = isExtGlass,
+                    NeedsPerFrameRestore = needsRestore
                 });
+            }
         }
 
         private void AddOwnHierarchy(Transform t, UnitPart ownerPart)
         {
             if (t == null) return;
-            Renderer[] arr = t.GetComponentsInChildren<Renderer>(true);
-            for (int i = 0; i < arr.Length; i++)
-                AddOwnRenderer(arr[i], ownerPart);
+            _tempRendererList.Clear();
+            t.GetComponentsInChildren(true, _tempRendererList);
+            int count = _tempRendererList.Count;
+            for (int i = 0; i < count; i++)
+                AddOwnRenderer(_tempRendererList[i], ownerPart);
+            _tempRendererList.Clear();
         }
 
         private void RefreshOwnAircraftRenderers(Component unit, Transform fallbackRoot)
@@ -2049,19 +2077,25 @@ namespace NuclearOptionWarpBridge
             catch { }
         }
 
-        private void BeginOwnAircraftIsolation(Camera mainCam, Camera cockpitCam, CameraStateManager csm)
+        private void BeginOwnAircraftIsolation(Camera mainCam, Camera cockpitCam, CameraStateManager csm, bool isMechanicalPilot = false)
         {
             try
             {
                 if (_ownAircraftIsolated)
-                    EndOwnAircraftIsolation();
+                    EndOwnAircraftIsolation(restorePersistent: false);
 
                 Component unit = _followingUnitField != null ? _followingUnitField.GetValue(csm) as Component : null;
                 Transform fallbackRoot = unit != null ? unit.transform : (csm.followingRB != null ? csm.followingRB.transform.root : null);
                 if (unit == null && fallbackRoot == null) return;
 
                 int uid = unit != null ? unit.GetInstanceID() : fallbackRoot.GetInstanceID();
-                if (uid != _cachedOwnId || !ReferenceEquals(unit, _cachedOwnUnit) || (Time.frameCount - _cachedOwnRefreshFrame) >= 90)
+                bool unitChanged = uid != _cachedOwnId || !ReferenceEquals(unit, _cachedOwnUnit);
+                if (unitChanged)
+                {
+                    ReleasePersistentOwnLayers();
+                    _exteriorGlassCache.Clear();
+                }
+                if (unitChanged || (Time.frameCount - _cachedOwnRefreshFrame) >= 180)
                 {
                     RefreshOwnAircraftRenderers(unit, fallbackRoot);
                     _cachedOwnUnit = unit;
@@ -2085,9 +2119,29 @@ namespace NuclearOptionWarpBridge
                     EnsureRendererIncludesLayer(cockpitCam, airLayer, "V8.1 CockpitAirframe");
                 }
 
+                // Immediately return any newly-detached battle-damage parts in _persistentOwnLayers back to their vanilla layer.
+                for (int i = _persistentOwnLayers.Count - 1; i >= 0; i--)
+                {
+                    SavedGoLayer p = _persistentOwnLayers[i];
+                    if (p.Go == null || (p.OwnerPart != null && p.OwnerPart.IsDetached()))
+                    {
+                        if (p.Go != null) p.Go.layer = p.OrigLayer;
+                        if (p.Go != null) _persistentOrigLayerByGoId.Remove(p.Go.GetInstanceID());
+                        _persistentOwnLayers.RemoveAt(i);
+                    }
+                }
+
                 // Expand cockpitCamRender farClipPlane (default 5m -> 60m) so full wings/tail/nose/ordnance draw on cockpitCamRender.
-                // Reversed-Z float depth retains full precision near the dashboard.
+                // v0.9.7: On uncrewed UCAVs (isMechanicalPilot), match cockpitCam.nearClipPlane to mainCam.nearClipPlane (0.20m)
+                // so the exterior nose cone (< 0.20m) stays clipped while wings & fuselage (>= 0.20m) isolate cleanly!
+                _savedCockpitNear = cockpitCam.nearClipPlane;
                 _savedCockpitFar = cockpitCam.farClipPlane;
+                _cockpitNearOverridden = false;
+                if (isMechanicalPilot && mainCam.nearClipPlane > cockpitCam.nearClipPlane)
+                {
+                    cockpitCam.nearClipPlane = mainCam.nearClipPlane;
+                    _cockpitNearOverridden = true;
+                }
                 if (cockpitCam.farClipPlane < 60.0f)
                     cockpitCam.farClipPlane = 60.0f;
 
@@ -2101,21 +2155,32 @@ namespace NuclearOptionWarpBridge
                     Renderer r = entry.Renderer;
                     if (r == null || !r.enabled) continue;
                     if (entry.OwnerPart != null && entry.OwnerPart.IsDetached()) continue;
-                    GameObject go = r.gameObject;
-                    if (!go.activeInHierarchy) continue;
-                    int origLayer = go.layer;
-                    if (origLayer == _cockpitLayerIdx || origLayer == _hudLayerIdx || origLayer == _uiLayerIdx ||
-                        origLayer == vLayer || origLayer == acLayer || origLayer == airLayer)
+                    GameObject go = entry.Go;
+                    if (go == null || !go.activeInHierarchy) continue;
+                    if (entry.IsExteriorGlass) continue;
+
+                    int curLayer = go.layer;
+                    if (curLayer == airLayer)
+                        continue; // Already persistently isolated!
+                    if (curLayer == _cockpitLayerIdx || curLayer == _hudLayerIdx || curLayer == _uiLayerIdx ||
+                        curLayer == vLayer || curLayer == acLayer)
                         continue;
-                    // V9.1: Do not pull exterior transparent glass (Shader Graphs/glass on Default layer, normally clipped by
-                    // mainCamera's 1.0m near plane) onto cockpitCamRender (near=0.01m), which would double-draw glossy exterior
-                    // glass directly over interior canopy_int glass and cause severe sun-reflection artifacts.
-                    if (entry.IsExteriorGlass)
-                        continue;
-                    int goId = go.GetInstanceID();
-                    if (_swappedGoIds.Add(goId))
+
+                    if (entry.NeedsPerFrameRestore)
                     {
-                        _swappedOwnLayers.Add(new SavedGoLayer { Go = go, OrigLayer = origLayer });
+                        if (_swappedGoIds.Add(entry.GoId))
+                        {
+                            _swappedOwnLayers.Add(new SavedGoLayer { Go = go, OwnerPart = entry.OwnerPart, OrigLayer = curLayer });
+                            go.layer = airLayer;
+                        }
+                    }
+                    else
+                    {
+                        if (!_persistentOrigLayerByGoId.ContainsKey(entry.GoId))
+                        {
+                            _persistentOrigLayerByGoId[entry.GoId] = curLayer;
+                            _persistentOwnLayers.Add(new SavedGoLayer { Go = go, OwnerPart = entry.OwnerPart, OrigLayer = curLayer });
+                        }
                         go.layer = airLayer;
                     }
                 }
@@ -2127,17 +2192,33 @@ namespace NuclearOptionWarpBridge
                 {
                     _lastLoggedOwnIsoId = uid;
                     string uname = unit != null ? unit.name : (fallbackRoot != null ? fallbackRoot.name : "null");
-                    _log?.LogInfo($"V8.1 OwnAircraft isolation active: unit='{uname}' layer={airLayer} swapped={_swappedOwnLayers.Count}/{_cachedOwnRenderers.Count} cockpitFar={_savedCockpitFar:F1}->{cockpitCam.farClipPlane:F1}");
+                    _log?.LogInfo($"v0.9.7 OwnAircraft isolation active: unit='{uname}' mech={isMechanicalPilot} layer={airLayer} persistentVisual={_persistentOwnLayers.Count} perFrameCollider={_swappedOwnLayers.Count}/{_cachedOwnRenderers.Count} near={_savedCockpitNear:F2}->{cockpitCam.nearClipPlane:F2} far={_savedCockpitFar:F1}->{cockpitCam.farClipPlane:F1}");
                 }
             }
             catch (Exception ex)
             {
-                EndOwnAircraftIsolation();
-                _log?.LogWarning($"V8.1 BeginOwnAircraftIsolation failed: {ex.Message}");
+                EndOwnAircraftIsolation(restorePersistent: true);
+                _log?.LogWarning($"v0.9.7 BeginOwnAircraftIsolation failed: {ex.Message}");
             }
         }
 
-        private void EndOwnAircraftIsolation()
+        private void ReleasePersistentOwnLayers()
+        {
+            try
+            {
+                for (int i = 0; i < _persistentOwnLayers.Count; i++)
+                {
+                    SavedGoLayer entry = _persistentOwnLayers[i];
+                    if (entry.Go != null)
+                        entry.Go.layer = entry.OrigLayer;
+                }
+            }
+            catch { }
+            _persistentOwnLayers.Clear();
+            _persistentOrigLayerByGoId.Clear();
+        }
+
+        private void EndOwnAircraftIsolation(bool restorePersistent = false)
         {
             try
             {
@@ -2151,9 +2232,20 @@ namespace NuclearOptionWarpBridge
             catch { }
             _swappedOwnLayers.Clear();
             _swappedGoIds.Clear();
+            if (restorePersistent && _persistentOwnLayers.Count > 0)
+            {
+                ReleasePersistentOwnLayers();
+            }
             if (_isolatedCockpitCam != null)
             {
-                try { _isolatedCockpitCam.farClipPlane = _savedCockpitFar; } catch { }
+                try
+                {
+                    if (_cockpitNearOverridden)
+                        _isolatedCockpitCam.nearClipPlane = _savedCockpitNear;
+                    _isolatedCockpitCam.farClipPlane = _savedCockpitFar;
+                }
+                catch { }
+                _cockpitNearOverridden = false;
                 _isolatedCockpitCam = null;
             }
             _ownAircraftIsolated = false;
@@ -2515,7 +2607,32 @@ namespace NuclearOptionWarpBridge
                 if (__instance == null || !_inPlaneCockpitStatic)
                     return;
                 Camera cam = renderingData.cameraData.camera;
-                if (cam == null || cam.cameraType != CameraType.Game || cam.orthographic || cam.targetTexture != null)
+                if (cam == null)
+                    return;
+
+                // v0.9.7: Enqueue single-cull HudSplitRenderPass directly onto PhysicalHUDRoot.hudOverlayCamera (targetTexture != null).
+                if (_hudOverlayCamStatic != null && ReferenceEquals(cam, _hudOverlayCamStatic))
+                {
+                    HudSplitRenderPass splitPass = _hudSplitPassStatic;
+                    if (splitPass != null && (splitPass.AircraftHudTarget != null || splitPass.VisorTarget != null))
+                    {
+                        try
+                        {
+                            __instance.EnqueuePass(splitPass);
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!_loggedEnqueueErrStatic)
+                            {
+                                _loggedEnqueueErrStatic = true;
+                                _log?.LogWarning($"HudSplitRenderPass AddRenderPasses failed on {cam.name}: {ex.Message}");
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if (cam.cameraType != CameraType.Game || cam.orthographic || cam.targetTexture != null)
                     return;
 
                 // V8.3: Capture mainCamera's 100% unoccluded outside-world depth at native camera render resolution

@@ -45,6 +45,7 @@ std::atomic<uint32_t> g_frame_index{0};
 std::atomic<uint64_t> g_hudless_alive_ptr{0};
 std::atomic<uint32_t> g_hudless_state{0x04u};  // D3D12_RESOURCE_STATE_RENDER_TARGET
 std::atomic<bool> g_hudless_seen_barrier{false};
+std::atomic<int64_t> g_last_world_depth_qpc{0};
 
 const void* ensure_mapped() {
     if (g_view) return g_view;
@@ -245,6 +246,11 @@ bool find_frame(uint32_t frame_index, FrameRecord& out) {
     out.world_pre_cockpit_ptr = tmp.worldPreCockpitTexPtr;
     out.post_world_hud_ptr = tmp.postWorldHudTexPtr;
     out.world_depth_ptr = tmp.worldDepthTexPtr;
+    if (out.world_depth_ptr != 0 && (tmp.flags & NO_WARP_FLAG_ACTIVE) && (tmp.flags & NO_WARP_FLAG_COCKPIT)) {
+        g_last_world_depth_qpc.store(qpc_now(), std::memory_order_relaxed);
+    } else if (out.world_depth_ptr == 0) {
+        g_last_world_depth_qpc.store(0, std::memory_order_relaxed);
+    }
     return true;
 }
 
@@ -1131,6 +1137,13 @@ bool hudless_resource(void*& out_res, uint32_t& out_state) {
     return true;
 }
 
+bool has_recent_world_depth() {
+    if (!g_settings.no_bridge_enable || !g_active.load(std::memory_order_relaxed) || !g_cockpit.load(std::memory_order_relaxed))
+        return false;
+    const int64_t t = g_last_world_depth_qpc.load(std::memory_order_relaxed);
+    return t > 0 && ms_since(t) < 250.0;
+}
+
 Status status() {
     // V9.4: Always poll live SHM (lock-free 256-byte seqlock read) so skip_reason() and the 120 Hz presenter
     // detect menu/camera transitions within < 1 ms instead of reading stale atomics from the last captured frame!
@@ -1156,6 +1169,7 @@ Status status() {
         g_active.store(false, std::memory_order_relaxed);
         g_cockpit.store(false, std::memory_order_relaxed);
         g_allow_overlay.store(false, std::memory_order_relaxed);
+        g_last_world_depth_qpc.store(0, std::memory_order_relaxed);
     }
 
     Status s;
@@ -1205,6 +1219,7 @@ void shutdown() {
     g_hudless_resolved_ptr.store(0, std::memory_order_relaxed);
     g_hudless_alive_ptr.store(0, std::memory_order_relaxed);
     g_hudless_seen_barrier.store(false, std::memory_order_relaxed);
+    g_last_world_depth_qpc.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace r2w::no_bridge

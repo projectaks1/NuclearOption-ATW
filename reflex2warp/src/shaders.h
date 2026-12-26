@@ -919,13 +919,14 @@ cbuffer Params : register(b0) {
     uint2 src_size;
     float2 tan_half;
     uint reset_env;
-    uint pad0;
+    uint offset_x;
     float4 col_x;
     float4 col_y;
     float4 col_z;
     float4 head_offset; // V9.3: xyz = drawn eye offset from cameraPivot in aircraft-local meters, w = valid (1/0)
     uint2 dist_size;
-    uint2 pad1;
+    uint offset_y;
+    uint pad2;
 };
 Texture2D<float4> cockpit_src : register(t0);
 Texture2D<float> cockpit_dist : register(t1);
@@ -980,10 +981,13 @@ bool probe_env_r(float r_guess, float3 d_pivot, float3 O_n, float2 margin,
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
-    if (any(id.xy >= env_size)) return;
+    const uint py = id.y + offset_y;
+    if (env_size.x == 0 || py >= env_size.y || id.x >= env_size.x) return;
+    const uint px = (id.x + offset_x) % env_size.x;
+    const uint2 dst = uint2(px, py);
     const float kPi = 3.14159265359;
-    const float az = ((float(id.x) + 0.5) / float(env_size.x) - 0.5) * (2.0 * kPi);
-    const float el = (0.5 - (float(id.y) + 0.5) / float(env_size.y)) * kPi;
+    const float az = ((float(px) + 0.5) / float(env_size.x) - 0.5) * (2.0 * kPi);
+    const float el = (0.5 - (float(py) + 0.5) / float(env_size.y)) * kPi;
     const float ce = cos(el);
     const float3 d_pivot = float3(ce * sin(az), sin(el), ce * cos(az));
     const float2 margin = 1.5 / float2(src_size);
@@ -1012,7 +1016,7 @@ void main(uint3 id : SV_DispatchThreadID)
     } else {
         // V9.3: Un-project drawn camera (at O_n) into canonical cameraPivot-centered 3D sphere (d_pivot, r_pivot)
         // so snapshots taken at any head-lean angle align seamlessly in 3D space!
-        const float prev_r = reset_env ? 0.0 : cockpit_env_dist[id.xy];
+        const float prev_r = reset_env ? 0.0 : cockpit_env_dist[dst];
         float r_cur = (prev_r > 0.10 && prev_r < 55.0) ? prev_r : 0.75;
         float2 uv_c = 0.0;
         float z_c = 0.0, r_h = 60.0, al = 0.0;
@@ -1057,24 +1061,24 @@ void main(uint3 id : SV_DispatchThreadID)
         const float4 cur = sample_src_color(final_uv);
         const float edge_px = min(min(final_uv.x, 1.0 - final_uv.x) * float(src_size.x),
                                   min(final_uv.y, 1.0 - final_uv.y) * float(src_size.y));
-        const float4 prev = reset_env ? float4(0.0, 0.0, 0.0, -1.0) : cockpit_env[id.xy];
-        const float prev_r = reset_env ? 0.0 : cockpit_env_dist[id.xy];
+        const float4 prev = reset_env ? float4(0.0, 0.0, 0.0, -1.0) : cockpit_env[dst];
+        const float prev_r = reset_env ? 0.0 : cockpit_env_dist[dst];
         if (prev.a >= 0.0 && edge_px < 8.0) {
             const float w = smoothstep(1.5, 8.0, edge_px);
-            cockpit_env[id.xy] = lerp(prev, cur, w);
+            cockpit_env[dst] = lerp(prev, cur, w);
             if (prev_r > 0.10 && abs(final_r - prev_r) <= 0.25 * max(final_r, prev_r))
-                cockpit_env_dist[id.xy] = lerp(prev_r, final_r, w);
+                cockpit_env_dist[dst] = lerp(prev_r, final_r, w);
             else
-                cockpit_env_dist[id.xy] = (w >= 0.5 || prev_r <= 0.10) ? final_r : prev_r;
+                cockpit_env_dist[dst] = (w >= 0.5 || prev_r <= 0.10) ? final_r : prev_r;
         } else {
-            cockpit_env[id.xy] = cur;
-            cockpit_env_dist[id.xy] = final_r;
+            cockpit_env[dst] = cur;
+            cockpit_env_dist[dst] = final_r;
         }
         return;
     }
     if (reset_env) {
-        cockpit_env[id.xy] = float4(0.0, 0.0, 0.0, -1.0);
-        cockpit_env_dist[id.xy] = 0.0;
+        cockpit_env[dst] = float4(0.0, 0.0, 0.0, -1.0);
+        cockpit_env_dist[dst] = 0.0;
     }
 }
 )hlsl";
@@ -1572,11 +1576,14 @@ float4 ps_main(V i) : SV_Target
             const float4 fc_near = mul(float4(ndc, prev_params.x, 1.0), to_drawn);
             const float2 uv_far  = (fc_far.xy  / max(fc_far.w,  1e-6)) * float2(0.5, -0.5) + 0.5;
             const float2 uv_near = (fc_near.xy / max(fc_near.w, 1e-6)) * float2(0.5, -0.5) + 0.5;
+            const float2 uv_scr_p = (float2(p.xy) + 0.5) / size;
             const float e_far  = min(min(uv_far.x,  1.0 - uv_far.x)  * size.x, min(uv_far.y,  1.0 - uv_far.y)  * size.y);
             const float e_near = min(min(uv_near.x, 1.0 - uv_near.x) * size.x, min(uv_near.y, 1.0 - uv_near.y) * size.y);
+            const float max_shift_px = max(length((uv_far - uv_scr_p) * size), length((uv_near - uv_scr_p) * size));
             bool maybe_need_prev = (fc_far.w <= 1e-6 || fc_near.w <= 1e-6 || min(e_far, e_near) < 8.0);
-            if (!maybe_need_prev) {
-                // Fast check whether Frame N's source point (along the depth ray) touched a canopy bar / cockpit edge:
+            if (!maybe_need_prev && max_shift_px >= 0.65) {
+                // Fast check whether Frame N's source point (along the depth ray) touched a canopy bar / cockpit edge
+                // (skipped on < 0.65 px steady-flight shifts where nothing was pulled out from behind a canopy bar):
                 const float ray_px = length((uv_near - uv_far) * size);
                 float hit_a = cockpit_layer.SampleLevel(s_linear, uv_far, 0).a;
                 if (hit_a <= 0.005 && ray_px > 1.5) {

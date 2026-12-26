@@ -645,7 +645,31 @@ void on_present(uint64_t frame) {
     }
 }
 
+bool g_cmd_events_registered = false;
+
+// Checks Reflex2Warp.ini at DLL attach time so ReShade never wraps D3D12 command lists, PSO binds,
+// barriers, or draw calls across Unity's worker threads when NuclearOptionWarpBridge supplies explicit RTs.
+bool want_command_list_hud_events() {
+    std::wstring path = module_folder(self_module()) + L"Reflex2Warp.ini";
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::wstring listed = listed_module_folder(self_module());
+        if (!listed.empty() && GetFileAttributesW((listed + L"Reflex2Warp.ini").c_str()) != INVALID_FILE_ATTRIBUTES)
+            path = listed + L"Reflex2Warp.ini";
+    }
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        const UINT nb = GetPrivateProfileIntW(L"Reflex2Warp", L"NoBridgeEnable", 1, path.c_str());
+        if (nb != 0) return false;
+        const UINT hp = GetPrivateProfileIntW(L"Reflex2Warp", L"HudPatterns", 0, path.c_str());
+        return hp != 0;
+    }
+    // Default Settings::no_bridge_enable is true for NuclearOption-ATW.
+    return false;
+}
+
 void register_events() {
+    reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
+    g_cmd_events_registered = want_command_list_hud_events();
+    if (!g_cmd_events_registered) return;
     reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
     reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
@@ -660,24 +684,26 @@ void register_events() {
     reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);
     reshade::register_event<reshade::addon_event::copy_resource>(on_copy_resource);
     reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
-    reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
 }
 
 void unregister_events() {
-    reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
-    reshade::unregister_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
-    reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
-    reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
-    reshade::unregister_event<reshade::addon_event::begin_render_pass>(on_begin_render_pass);
-    reshade::unregister_event<reshade::addon_event::end_render_pass>(on_end_render_pass);
-    reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
-    reshade::unregister_event<reshade::addon_event::draw>(on_draw);
-    reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
-    reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
-    reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
-    reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);
-    reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy_resource);
-    reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
+    if (g_cmd_events_registered) {
+        reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+        reshade::unregister_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+        reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets);
+        reshade::unregister_event<reshade::addon_event::begin_render_pass>(on_begin_render_pass);
+        reshade::unregister_event<reshade::addon_event::end_render_pass>(on_end_render_pass);
+        reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
+        reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+        reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
+        reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear_render_target_view);
+        reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy_resource);
+        reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_texture_region);
+        g_cmd_events_registered = false;
+    }
     reshade::unregister_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
 }
 

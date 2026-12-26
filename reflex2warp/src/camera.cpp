@@ -899,6 +899,9 @@ static bool mouse_at_locked(int64_t qpc, MouseSample& out, bool* sampled = nullp
 }
 
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
+    if (g_input.alive() && g_input.has_history()) {
+        return g_input.mouse_at(qpc, x, y, sampled);
+    }
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
     MouseSample s;
     const bool ok = mouse_at_locked(qpc, s, sampled);
@@ -910,6 +913,27 @@ bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
 }
 
 bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel) {
+    if (g_input.alive() && g_input.has_history()) {
+        travel = {};
+        int64_t bx = 0, by = 0, b_qpc = 0;
+        double b_tx = 0.0, b_ty = 0.0;
+        if (!g_input.mouse_at(end, bx, by, nullptr, &b_tx, &b_ty, &b_qpc, !live)) return live;
+        if (live) {
+            b_tx += std::fabs(double(x) - double(bx));
+            b_ty += std::fabs(double(y) - double(by));
+        } else {
+            x = bx;
+            y = by;
+        }
+        int64_t ax = 0, ay = 0;
+        double a_tx = 0.0, a_ty = 0.0;
+        if (start < end && start <= b_qpc && g_input.mouse_at(start, ax, ay, nullptr, &a_tx, &a_ty)) {
+            travel.has_start = true;
+            travel.x = b_tx - a_tx;
+            travel.y = b_ty - a_ty;
+        }
+        return true;
+    }
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
     travel = {};
     MouseSample a, b;

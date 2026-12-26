@@ -1,4 +1,4 @@
-# Nuclear Option Async Timewarp (ATW) — v0.9.6
+# Nuclear Option Async Timewarp (ATW) — v0.9.7
 
 6-DoF cockpit Asynchronous Timewarp (ATW) for **Nuclear Option** on DirectX 12, delivering smooth high-refresh-rate cockpit camera rotation, Free Look, head tracking, and flight motion even when the simulation is CPU-bound.
 
@@ -24,6 +24,8 @@ In heavy missions and full multiplayer servers, Nuclear Option is CPU bound, whi
 - **4-Layer Cockpit Compositor:** Separates and reprojects the outside world (6-DoF + depth via NVIDIA Latewarp), your own aircraft cockpit & nose HUD (3-DoF head-relative), world-locked flight HUD & target markers (3-DoF world-relative), and static visor/corner UI (0-DoF locked) — preventing HUD shear over canopy bars and airframe ghosting.
 - **3D Depth-Reprojected Cockpit Cache:** Reprojects cached cockpit snapshots from each frame's head-lean offset so fast Free Look pans fill uncovered cockpit borders cleanly.
 - **Cockpit-Only Activation (Fail-Closed):** Automatically activates only inside live aircraft cockpits and hands presentation completely back to the game in menus, hangars, spectator views, and external cameras.
+- **Single-Cull 4-Layer HUD & Visor Split (`v0.9.7`):** Renders aircraft-locked nose HUD and visor-locked HMD symbology inside `HUDOverlayCamera`'s single URP RenderGraph cull, eliminating auxiliary camera culls, ReShade per-draw DX12 worker lock contention, redundant DLSS depth copies, and 1 kHz polling wakeups.
+- **Q-4D Hammerhead (UCAV) Nose-Sensor Isolation (`v0.9.7`):** Matches `cockpitCamRender`'s near clip plane to the exterior sensor clip plane so UCAV airframes isolate cleanly without obstructing the nose camera or stuttering during maneuvers.
 - **Built-in `NuclearOptionDLSS 0.6.4` Non-Cockpit Fix:** Patches `NuclearDLSS.BuildScene` on DX12 so non-cockpit 3D cameras (hangar, external cam, menus) do not turn black or freeze on a stale cockpit frame.
 - **Resolution & Refresh-Rate Agnostic:** Adapts automatically to 1080p, 1440p, 16:10, 4K, ultrawide, and your display's native refresh rate.
 
@@ -137,7 +139,6 @@ If you install this mod through **[NOMM](https://github.com/Combat787/NOMM)**:
 
 ## Known Limitations & Disclaimers
 
-- **Q-4D Hammerhead (UCAV) stutter:** The Q-4D Hammerhead currently exhibits noticeable stuttering while ATW is active.
 - **Clouds & distant terrain stutter:** Volumetric clouds and distant ground/horizon geometry can stutter or shimmer during rapid camera or aircraft motion.
 - **Mod compatibility:** Not tested with any mods other than the prerequisites explicitly listed above (`NuclearOptionDLSS` v0.6.4 and ReShade 6.9+ with full add-on support).
 - **Unsigned binaries:** `reflex2warp.addon64`, `reflex2warp_input.exe`, and `NuclearOptionWarpBridge.dll` are unsigned community binaries and may trigger Windows Defender SmartScreen warnings. Verify file hashes against `SHA256SUMS.txt`.

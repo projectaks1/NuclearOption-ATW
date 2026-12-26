@@ -18,7 +18,7 @@
 
 extern "C" __declspec(dllexport) const char* NAME = "Reflex2Warp";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Nuclear Option 6-DoF Cockpit Asynchronous Timewarp (v0.9.6), built on Reflex2Warp by JeanueOW. "
+    "Nuclear Option 6-DoF Cockpit Asynchronous Timewarp (v0.9.7), built on Reflex2Warp by JeanueOW. "
     "Uses NVIDIA Reflex 2 Frame Warp + 4-layer HUD/cockpit composition to present smooth high-Hz cockpit views. "
     "Hooks D3D12/NGX/NvAPI — do not use in games with kernel anti-cheat.";
 

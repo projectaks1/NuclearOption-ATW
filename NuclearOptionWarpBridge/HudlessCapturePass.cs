@@ -1678,4 +1678,152 @@ namespace NuclearOptionWarpBridge
             }
         }
     }
+
+    // v0.9.7: Renders Layer 30 (Aircraft-Locked Nose HUD) into AircraftHudTarget and Layer 31 (Visor-Locked HMD)
+    // into VisorTarget inside PhysicalHUDRoot.hudOverlayCamera's single ScriptableRenderContext.Cull & RenderGraph,
+    // eliminating 2 full URP Base Cameras (NoWarpAircraftHudCamera & NoWarpHmdVisorCamera), 2 extra scene culls,
+    // 2 full RenderGraph compilations per frame, and 16.4 MB of persistent depth buffers while preserving ARGBHalf + 24-bit depth/stencil.
+    internal sealed class HudSplitRenderPass : ScriptableRenderPass, IDisposable
+    {
+        private sealed class SplitPassData
+        {
+            public RendererListHandle OpaqueList;
+            public RendererListHandle TransparentList;
+        }
+
+        private static readonly List<ShaderTagId> ShaderTags = new List<ShaderTagId>
+        {
+            new ShaderTagId("SRPDefaultUnlit"),
+            new ShaderTagId("UniversalForward"),
+            new ShaderTagId("UniversalForwardOnly")
+        };
+
+        private readonly Action<string> _logInfo;
+        private RenderTexture _cachedAcRt;
+        private RTHandle _cachedAcHandle;
+        private RenderTexture _cachedVisorRt;
+        private RTHandle _cachedVisorHandle;
+        private bool _loggedActive;
+
+        public RenderTexture AircraftHudTarget { get; set; }
+        public int AircraftHudLayerMask { get; set; }
+        public RenderTexture VisorTarget { get; set; }
+        public int VisorLayerMask { get; set; }
+
+        public HudSplitRenderPass(Action<string> logInfo = null)
+        {
+            _logInfo = logInfo;
+            renderPassEvent = RenderPassEvent.AfterRendering;
+        }
+
+        public void Dispose()
+        {
+            if (_cachedAcHandle != null)
+            {
+                _cachedAcHandle.Release();
+                _cachedAcHandle = null;
+            }
+            _cachedAcRt = null;
+            if (_cachedVisorHandle != null)
+            {
+                _cachedVisorHandle.Release();
+                _cachedVisorHandle = null;
+            }
+            _cachedVisorRt = null;
+        }
+
+        private static void RecordLayerSubPass(
+            RenderGraph renderGraph,
+            string passName,
+            TextureHandle colorTarget,
+            TextureHandle depthTarget,
+            int layerMask,
+            UniversalRenderingData urd,
+            UniversalCameraData camData,
+            UniversalLightData lightData)
+        {
+            DrawingSettings opaqueDraw = RenderingUtils.CreateDrawingSettings(
+                ShaderTags, urd, camData, lightData, camData.defaultOpaqueSortFlags);
+            FilteringSettings opaqueFilter = new FilteringSettings(RenderQueueRange.opaque, layerMask);
+            RendererListParams opaqueParams = new RendererListParams(urd.cullResults, opaqueDraw, opaqueFilter);
+            RendererListHandle opaqueHandle = renderGraph.CreateRendererList(opaqueParams);
+
+            DrawingSettings transDraw = RenderingUtils.CreateDrawingSettings(
+                ShaderTags, urd, camData, lightData, SortingCriteria.CommonTransparent);
+            FilteringSettings transFilter = new FilteringSettings(RenderQueueRange.transparent, layerMask);
+            RendererListParams transParams = new RendererListParams(urd.cullResults, transDraw, transFilter);
+            RendererListHandle transHandle = renderGraph.CreateRendererList(transParams);
+
+            using (IRasterRenderGraphBuilder builder = renderGraph.AddRasterRenderPass<SplitPassData>(passName, out SplitPassData data))
+            {
+                data.OpaqueList = opaqueHandle;
+                data.TransparentList = transHandle;
+                builder.SetRenderAttachment(colorTarget, 0, AccessFlags.Write);
+                builder.SetRenderAttachmentDepth(depthTarget, AccessFlags.Write);
+                builder.UseRendererList(data.OpaqueList);
+                builder.UseRendererList(data.TransparentList);
+                builder.AllowPassCulling(false);
+                builder.SetRenderFunc(static (SplitPassData d, RasterGraphContext ctx) =>
+                {
+                    ctx.cmd.ClearRenderTarget(true, true, Color.clear);
+                    ctx.cmd.DrawRendererList(d.OpaqueList);
+                    ctx.cmd.DrawRendererList(d.TransparentList);
+                });
+            }
+        }
+
+        public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+        {
+            bool hasAc = AircraftHudTarget != null && AircraftHudTarget.IsCreated() && AircraftHudLayerMask != 0;
+            bool hasVisor = VisorTarget != null && VisorTarget.IsCreated() && VisorLayerMask != 0;
+            if (!hasAc && !hasVisor)
+                return;
+
+            UniversalRenderingData urd = frameData.Get<UniversalRenderingData>();
+            UniversalCameraData camData = frameData.Get<UniversalCameraData>();
+            UniversalLightData lightData = frameData.Get<UniversalLightData>();
+            if (urd == null || camData == null || lightData == null)
+                return;
+
+            RenderTexture refRt = hasAc ? AircraftHudTarget : VisorTarget;
+            var depthDesc = new TextureDesc(refRt.width, refRt.height)
+            {
+                depthBufferBits = DepthBits.Depth24,
+                msaaSamples = MSAASamples.None,
+                clearBuffer = false,
+                name = "NoWarpHudSplitDepth"
+            };
+            TextureHandle sharedDepth = renderGraph.CreateTexture(depthDesc);
+
+            if (hasAc)
+            {
+                if (!ReferenceEquals(_cachedAcRt, AircraftHudTarget) || _cachedAcHandle == null)
+                {
+                    if (_cachedAcHandle != null) _cachedAcHandle.Release();
+                    _cachedAcRt = AircraftHudTarget;
+                    _cachedAcHandle = RTHandles.Alloc(AircraftHudTarget);
+                }
+                TextureHandle acColor = renderGraph.ImportTexture(_cachedAcHandle);
+                RecordLayerSubPass(renderGraph, "NoWarpAircraftHudSplit", acColor, sharedDepth, AircraftHudLayerMask, urd, camData, lightData);
+            }
+
+            if (hasVisor)
+            {
+                if (!ReferenceEquals(_cachedVisorRt, VisorTarget) || _cachedVisorHandle == null)
+                {
+                    if (_cachedVisorHandle != null) _cachedVisorHandle.Release();
+                    _cachedVisorRt = VisorTarget;
+                    _cachedVisorHandle = RTHandles.Alloc(VisorTarget);
+                }
+                TextureHandle visorColor = renderGraph.ImportTexture(_cachedVisorHandle);
+                RecordLayerSubPass(renderGraph, "NoWarpHmdVisorSplit", visorColor, sharedDepth, VisorLayerMask, urd, camData, lightData);
+            }
+
+            if (!_loggedActive)
+            {
+                _loggedActive = true;
+                _logInfo?.Invoke($"v0.9.7 HudSplitRenderPass active on '{(camData.camera != null ? camData.camera.name : "null")}': ac={hasAc}(mask=0x{AircraftHudLayerMask:X}) visor={hasVisor}(mask=0x{VisorLayerMask:X}) rt={refRt.width}x{refRt.height}");
+            }
+        }
+    }
 }

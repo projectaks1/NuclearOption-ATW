@@ -63,7 +63,7 @@ struct Settings {
     // HUD handling.
     bool hud_enable = true;
     bool hud_streamline = true;  // the HUD-less picture the game hands to Streamline (frame generation integrations)
-    bool hud_patterns = true;    // a copy of the picture taken right before the game draws its HUD
+    bool hud_patterns = false;   // a copy of the picture taken right before the game draws its HUD (unused when NoBridgeEnable=1)
     float hud_threshold = 0.03f; // colour difference that counts as HUD
     int hud_dilate = 1;          // pixels added around the HUD
     float hud_max_coverage = 0.40f;  // a "HUD" covering more of the screen than this is not trusted

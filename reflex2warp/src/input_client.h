@@ -31,6 +31,10 @@ public:
     }
     int64_t events() const { return shared_ ? shared_->events : 0; }
     int64_t last_event_qpc() const { return shared_ ? shared_->last_qpc : 0; }
+    int64_t last_moved_qpc() const { return shared_ ? shared_->last_moved_qpc : 0; }
+    bool has_history() const { return shared_ && shared_->version == kInputVersion && shared_->ring_count > 0; }
+    bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr, double* out_tx = nullptr, double* out_ty = nullptr,
+                  int64_t* out_sample_qpc = nullptr, bool interpolate = true) const;
     const char* status() const { return status_.load(); }
 
 private:

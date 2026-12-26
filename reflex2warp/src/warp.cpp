@@ -1146,6 +1146,9 @@ struct Pres {
     bool cockpit_env_ready = false;
     uint64_t cockpit_env_seq = 0;
     int64_t cockpit_env_last_qpc = 0;
+    uint32_t cockpit_env_warm_frames = 0;
+    float cockpit_env_last_q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float cockpit_env_last_pos[3] = {0.0f, 0.0f, 0.0f};
     ComPtr<ID3D12PipelineState> pso;
     DXGI_FORMAT pso_format = DXGI_FORMAT_UNKNOWN;
     // GPU timestamps of each frame's work (start, end): how long the GPU lets it wait while the game keeps it busy.
@@ -1691,7 +1694,7 @@ void note_shown(const CamParams& c, int64_t at) {
 
 // The mouse is in use: it moved within the last 150 ms (or two frame delays, the longer).
 bool mouse_in_use(int64_t now) {
-    const int64_t moved = g_mouse_moved.load();
+    const int64_t moved = std::max(g_mouse_moved.load(), g_input.last_moved_qpc());
     return moved && now - moved < std::max(qpc_freq() * 150 / 1000, 2 * g_show_delay.load());
 }
 
@@ -1876,7 +1879,8 @@ View relative_view(const CamParams& c, int64_t at, const View& turn) {
 }
 
 bool no_bridge_blocks_mouse(const CamParams& c) {
-    return g_settings.no_bridge_enable && g_settings.no_bridge_block_raw_mouse && (!c.no_snap.valid || !c.no_snap.mouse_look);
+    return g_settings.no_bridge_enable && g_settings.no_bridge_block_raw_mouse &&
+           (c.no_snap.valid ? !c.no_snap.mouse_look : no_bridge::status().connected);
 }
 
 // V5.9: Presenter-thread-only adaptive raw-mouse smoother (zero thread race).
@@ -1964,7 +1968,7 @@ View presenter_view(int64_t at, CamParams c, GroupRefresh* step = nullptr) {
             v.eye_blend = r.eye_blend;
             v.play_qpc = r.play_qpc;
             v.valid = true;
-            v.sampled = false;
+            v.sampled = true;
             g_turn_source.store(c.no_snap.mouse_look ? 1 : 5, std::memory_order_relaxed);
             return v;
         }
@@ -2406,14 +2410,16 @@ bool latch_once() {
     int64_t x, y;
     g_input.read(x, y);
     const int64_t now = qpc_now();
-    camera::record_mouse(now, x, y);
-    // Moved, not just nudged: a few counts from where it last moved (sensor noise, a bumped desk stay below).
-    static int64_t anchor_x = 0, anchor_y = 0;
-    const int64_t moved = (x > anchor_x ? x - anchor_x : anchor_x - x) + (y > anchor_y ? y - anchor_y : anchor_y - y);
-    if (moved >= 3) {
-        anchor_x = x;
-        anchor_y = y;
-        g_mouse_moved = now;
+    if (!g_input.has_history()) {
+        camera::record_mouse(now, x, y);
+        // Moved, not just nudged: a few counts from where it last moved (sensor noise, a bumped desk stay below).
+        static int64_t anchor_x = 0, anchor_y = 0;
+        const int64_t moved = (x > anchor_x ? x - anchor_x : anchor_x - x) + (y > anchor_y ? y - anchor_y : anchor_y - y);
+        if (moved >= 3) {
+            anchor_x = x;
+            anchor_y = y;
+            g_mouse_moved = now;
+        }
     }
     bool any = false;
     if (g_dev.ready.load(std::memory_order_acquire)) {
@@ -2439,6 +2445,12 @@ DWORD WINAPI latch_main(void* module) {
     if (!timer) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
     while (!g_latch_stop.load()) {
         const bool busy = latch_once();
+        if (!busy && g_input.has_history() && g_latch_wake) {
+            // v0.9.7: reflex2warp_input.exe records exact WM_INPUT QPC timestamps directly into shared memory.
+            // Sleep indefinitely with zero wakeups while no late-latch GPU matrix slot is active.
+            WaitForSingleObject(g_latch_wake, INFINITE);
+            continue;
+        }
         LARGE_INTEGER due;
         due.QuadPart = busy ? -5000 : -10000;  // 0.5 ms while a frame waits for the GPU, else 1 ms
         if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
@@ -5435,15 +5447,18 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     if (!signal_present(native_queue, st)) return;
     if (warped) g_lw.routes.submitted(in.route, frame, qpc_now());
     if (warped && cam.direct && g_settings.follow_game_camera) record_game_turn(submitted, cam, h, frame);
+    bool wake_latch = false;
     {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         s.fence_value = g_dev.fence_next;
         if (!target.grouped) {
             s.cam = cam;
             s.target = target;
-            s.active = warped && !clean;
+            wake_latch = warped && !clean;
+            s.active = wake_latch;
         }
     }
+    if (wake_latch && g_latch_wake) SetEvent(g_latch_wake);
 
     st.record_ms = qpc_ms(qpc_now() - t0);
     PictureWarp picture;
@@ -5843,6 +5858,7 @@ void release_presenter() {
     g_pres.cockpit_env_ready = false;
     g_pres.cockpit_env_seq = 0;
     g_pres.cockpit_env_last_qpc = 0;
+    g_pres.cockpit_env_warm_frames = 0;
     g_pres.pso.Reset();
     g_pres.pso_format = DXGI_FORMAT_UNKNOWN;
     g_pres.fence.Reset();
@@ -6148,7 +6164,10 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         // and only wipe it when genuinely leaving the cockpit / switching aircraft or recreating the queue.
         const bool keep_env = reason && (std::strstr(reason, "cursor") != nullptr ||
                                          std::strstr(reason, "foreground") != nullptr);
-        if (!keep_env) g_pres.cockpit_env_ready = false;
+        if (!keep_env) {
+            g_pres.cockpit_env_ready = false;
+            g_pres.cockpit_env_warm_frames = 0;
+        }
         g_pres.cockpit_env_seq = 0;
     };
     const auto error = [&](const char* text, double retry_ms) {
@@ -6389,6 +6408,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
                 stay_now = shown_seq = 0;
                 g_pres.cockpit_env_ready = false;
                 g_pres.cockpit_env_seq = 0;
+                g_pres.cockpit_env_warm_frames = 0;
             }
             const uint64_t done = g_dev.fence->GetCompletedValue();
             if (done == UINT64_MAX) break;
@@ -6551,6 +6571,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             g_pres.cockpit_env_ready = false;
             g_pres.cockpit_env_seq = 0;
             g_pres.cockpit_env_last_qpc = 0;
+            g_pres.cockpit_env_warm_frames = 0;
         }
         if (g_pres.pso_format != overlay.format() || !g_pres.pso) {
             g_pres.pso = make_blit_pso(overlay.format());
@@ -6609,14 +6630,24 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         const int64_t aim_now = qpc_now();
         // Below 100% a picture without camera matrices, and a direct DLSS camera at 0%, are tied to the picture even
         // when the GPU runs late. With FG the last mouse sample is taken just before submission.
+        const bool nb_v7_fixed = g_settings.no_bridge_enable && shown.cam.no_snap.valid &&
+            shown.cam.no_snap.cockpit && shown.cam.no_snap.has_ring_pose &&
+            (!shown.cam.grouped || g_settings.no_bridge_with_fg);
         const bool fixed_refresh = !shown.cam.grouped &&
             ((shown.cam.relative_depth && g_settings.latency_reduction < 1.0f) ||
              (shown.cam.direct && g_settings.follow_game_camera && g_settings.latency_reduction == 0.0f));
         View fixed_view;
         if (fixed_refresh) fixed_view = presenter_view(due, shown.cam, &group_refresh);
+        View nb_sampled_view;
+        bool have_nb_sampled = false;
         const CamParams* prev_cam_ptr = use_prev_fill ? &shown.prev_cam : nullptr;
-        in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || (!shown.cam.grouped && presenter_aim_stable(due, aim_now)),
-                                [&] { return fixed_refresh ? fixed_view : presenter_view(std::max(aim_now, due), shown.cam); },
+        in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || nb_v7_fixed || (!shown.cam.grouped && presenter_aim_stable(due, aim_now)),
+                                [&] {
+                                    if (fixed_refresh) return fixed_view;
+                                    nb_sampled_view = presenter_view(std::max(aim_now, due), shown.cam);
+                                    have_nb_sampled = true;
+                                    return nb_sampled_view;
+                                },
                                 prev_cam_ptr, use_curr_color, use_cockpit_env);
         if (!evaluate_latewarp(L, in)) {
             L->Close();
@@ -6630,59 +6661,126 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         // The warped picture into the overlay's back buffer.
         ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
         L->SetDescriptorHeaps(1, heaps);  // NGX replaced them
-        // V9: Once per new Unity frame, splat Layer 2 (shown.cockpit) into the presenter-owned 360x180 cockpit sphere.
+        // V9 / v0.9.7: Update the presenter-owned 360x180 cockpit sphere once per new Unity frame,
+        // skipping redundant dispatches during steady forward flight (still refreshing at >= 5 Hz for live sun/MFDs)
+        // and restricting non-reset dispatches to Frame N's spherical camera frustum bounding box (~80% fewer threads).
         if (update_cockpit_env) {
             const int64_t env_now = qpc_now();
             const uint32_t reset_env = (!g_pres.cockpit_env_ready ||
                 (g_pres.cockpit_env_last_qpc > 0 && ms_since(g_pres.cockpit_env_last_qpc) > 60000.0)) ? 1u : 0u;
+            if (reset_env) g_pres.cockpit_env_warm_frames = 0;
+
             float inv_ac[4], q_head_n[4], inv_head_n[4];
             no_bridge::quat_inv(shown.cam.no_snap.aircraft_rot, inv_ac);
             no_bridge::quat_mul(inv_ac, shown.cam.no_snap.cam_rot, q_head_n);
             no_bridge::quat_normalize(q_head_n);
-            no_bridge::quat_inv(q_head_n, inv_head_n);
-            const float tan_hy = std::tan(0.5f * shown.cam.vfov);
-            const float tan_hx = tan_hy * shown.cam.aspect;
-            const float ex[3] = {1.0f, 0.0f, 0.0f};
-            const float ey[3] = {0.0f, 1.0f, 0.0f};
-            const float ez[3] = {0.0f, 0.0f, 1.0f};
-            const uint32_t dist_w = shown.cockpit_dist ? (w + 1) / 2 : 0u;
-            const uint32_t dist_h = shown.cockpit_dist ? (h + 1) / 2 : 0u;
-            struct EnvConst {
-                uint32_t env_w, env_h, src_w, src_h;
-                float tan_hx, tan_hy;
-                uint32_t reset_env, pad0;
-                float col_x[4];
-                float col_y[4];
-                float col_z[4];
-                float head_offset[4];
-                uint32_t dist_w, dist_h, pad1, pad2;
-            } ec{kEnvW, kEnvH, w, h, tan_hx, tan_hy, reset_env, 0u, {}, {}, {}, {}, dist_w, dist_h, 0u, 0u};
-            no_bridge::quat_rotate_vec(inv_head_n, ex, ec.col_x);
-            no_bridge::quat_rotate_vec(inv_head_n, ey, ec.col_y);
-            no_bridge::quat_rotate_vec(inv_head_n, ez, ec.col_z);
+
+            float head_pos[3] = {0.0f, 0.0f, 0.0f};
             if (shown.cam.no_snap.has_head_local) {
-                ec.head_offset[0] = shown.cam.no_snap.head_local_pos[0];
-                ec.head_offset[1] = shown.cam.no_snap.head_local_pos[1];
-                ec.head_offset[2] = shown.cam.no_snap.head_local_pos[2];
-                ec.head_offset[3] = 1.0f;
+                head_pos[0] = shown.cam.no_snap.head_local_pos[0];
+                head_pos[1] = shown.cam.no_snap.head_local_pos[1];
+                head_pos[2] = shown.cam.no_snap.head_local_pos[2];
             }
-            D3D12_RESOURCE_BARRIER eb0[2] = {
-                transition(g_pres.cockpit_env.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(g_pres.cockpit_env_dist.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-            L->ResourceBarrier(2, eb0);
-            L->SetComputeRootSignature(g_dev.cs_rs.Get());
-            L->SetPipelineState(g_dev.pso_cockpit_env.Get());
-            L->SetComputeRoot32BitConstants(0, 28, &ec, 0);
-            L->SetComputeRootDescriptorTable(1, gpu_at(base + 14));
-            L->SetComputeRootDescriptorTable(2, gpu_at(base + 18));
-            L->Dispatch((kEnvW + 15) / 16, (kEnvH + 15) / 16, 1);
-            D3D12_RESOURCE_BARRIER eb1[2] = {
-                transition(g_pres.cockpit_env.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                transition(g_pres.cockpit_env_dist.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
-            L->ResourceBarrier(2, eb1);
-            g_pres.cockpit_env_ready = true;
-            g_pres.cockpit_env_seq = shown_seq;
-            g_pres.cockpit_env_last_qpc = env_now;
+            const float dpos_x = head_pos[0] - g_pres.cockpit_env_last_pos[0];
+            const float dpos_y = head_pos[1] - g_pres.cockpit_env_last_pos[1];
+            const float dpos_z = head_pos[2] - g_pres.cockpit_env_last_pos[2];
+            const float dpos2 = dpos_x * dpos_x + dpos_y * dpos_y + dpos_z * dpos_z;
+            const float dhead_rad = reset_env ? 1.0f : no_bridge::quat_angle_rad(q_head_n, g_pres.cockpit_env_last_q);
+            const bool skip_steady_env = !reset_env && g_pres.cockpit_env_warm_frames >= 4 &&
+                dhead_rad < 0.0035f && dpos2 < 2.25e-6f &&
+                g_pres.cockpit_env_last_qpc > 0 && ms_since(g_pres.cockpit_env_last_qpc) < 200.0;
+
+            if (skip_steady_env) {
+                g_pres.cockpit_env_seq = shown_seq;
+            } else {
+                no_bridge::quat_inv(q_head_n, inv_head_n);
+                const float tan_hy = std::tan(0.5f * shown.cam.vfov);
+                const float tan_hx = tan_hy * shown.cam.aspect;
+                const float ex[3] = {1.0f, 0.0f, 0.0f};
+                const float ey[3] = {0.0f, 1.0f, 0.0f};
+                const float ez[3] = {0.0f, 0.0f, 1.0f};
+                const uint32_t dist_w = shown.cockpit_dist ? (w + 1) / 2 : 0u;
+                const uint32_t dist_h = shown.cockpit_dist ? (h + 1) / 2 : 0u;
+
+                uint32_t off_x = 0u, off_y = 0u, disp_w = kEnvW, disp_h = kEnvH;
+                if (!reset_env) {
+                    constexpr float kPiF = 3.14159265359f;
+                    float fwd_ac[3];
+                    no_bridge::quat_rotate_vec(q_head_n, ez, fwd_ac);
+                    const float pos_mag = std::sqrt(head_pos[0] * head_pos[0] + head_pos[1] * head_pos[1] + head_pos[2] * head_pos[2]);
+                    const float parallax_pad = shown.cam.no_snap.has_head_local ? std::asin(std::min(0.95f, pos_mag / 0.25f)) : 0.0f;
+                    const float half_cone = std::atan(std::hypot(tan_hx, tan_hy)) + parallax_pad + 0.08f;
+                    if (half_cone < 1.48f) {
+                        const float el_c = std::asin(std::clamp(fwd_ac[1], -1.0f, 1.0f));
+                        const float el_hi = std::min(0.5f * kPiF, el_c + half_cone);
+                        const float el_lo = std::max(-0.5f * kPiF, el_c - half_cone);
+                        const int y0 = std::clamp(int(std::floor((0.5f - el_hi / kPiF) * float(kEnvH))) - 2, 0, int(kEnvH) - 1);
+                        const int y1 = std::clamp(int(std::ceil((0.5f - el_lo / kPiF) * float(kEnvH))) + 2, 1, int(kEnvH));
+                        off_y = uint32_t(y0) & ~15u;
+                        disp_h = std::min(kEnvH - off_y, uint32_t(std::max(16, y1 - int(off_y))));
+
+                        const float max_abs_el = std::max(std::fabs(el_lo), std::fabs(el_hi));
+                        if (max_abs_el < 0.5f * kPiF - 0.05f) {
+                            const float sin_az = std::sin(half_cone) / std::max(0.05f, std::cos(max_abs_el));
+                            if (sin_az < 0.985f) {
+                                const float az_half = std::asin(sin_az) + 0.06f;
+                                if (az_half < kPiF - 0.08f) {
+                                    const float az_c = std::atan2(fwd_ac[0], fwd_ac[2]);
+                                    float u0 = (az_c - az_half) / (2.0f * kPiF) + 0.5f;
+                                    u0 -= std::floor(u0);
+                                    const int x0 = int(std::floor(u0 * float(kEnvW))) - 2;
+                                    const int span_x = int(std::ceil((2.0f * az_half / (2.0f * kPiF)) * float(kEnvW))) + 6;
+                                    if (span_x > 0 && span_x + 16 < int(kEnvW)) {
+                                        const int x0_wrap = ((x0 % int(kEnvW)) + int(kEnvW)) % int(kEnvW);
+                                        off_x = uint32_t(x0_wrap);
+                                        disp_w = std::min(kEnvW, uint32_t(span_x + 16));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                struct EnvConst {
+                    uint32_t env_w, env_h, src_w, src_h;
+                    float tan_hx, tan_hy;
+                    uint32_t reset_env, offset_x;
+                    float col_x[4];
+                    float col_y[4];
+                    float col_z[4];
+                    float head_offset[4];
+                    uint32_t dist_w, dist_h, offset_y, pad2;
+                } ec{kEnvW, kEnvH, w, h, tan_hx, tan_hy, reset_env, off_x, {}, {}, {}, {}, dist_w, dist_h, off_y, 0u};
+                no_bridge::quat_rotate_vec(inv_head_n, ex, ec.col_x);
+                no_bridge::quat_rotate_vec(inv_head_n, ey, ec.col_y);
+                no_bridge::quat_rotate_vec(inv_head_n, ez, ec.col_z);
+                if (shown.cam.no_snap.has_head_local) {
+                    ec.head_offset[0] = head_pos[0];
+                    ec.head_offset[1] = head_pos[1];
+                    ec.head_offset[2] = head_pos[2];
+                    ec.head_offset[3] = 1.0f;
+                }
+                D3D12_RESOURCE_BARRIER eb0[2] = {
+                    transition(g_pres.cockpit_env.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(g_pres.cockpit_env_dist.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+                L->ResourceBarrier(2, eb0);
+                L->SetComputeRootSignature(g_dev.cs_rs.Get());
+                L->SetPipelineState(g_dev.pso_cockpit_env.Get());
+                L->SetComputeRoot32BitConstants(0, 28, &ec, 0);
+                L->SetComputeRootDescriptorTable(1, gpu_at(base + 14));
+                L->SetComputeRootDescriptorTable(2, gpu_at(base + 18));
+                L->Dispatch((disp_w + 15) / 16, (disp_h + 15) / 16, 1);
+                D3D12_RESOURCE_BARRIER eb1[2] = {
+                    transition(g_pres.cockpit_env.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(g_pres.cockpit_env_dist.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
+                L->ResourceBarrier(2, eb1);
+                g_pres.cockpit_env_ready = true;
+                g_pres.cockpit_env_seq = shown_seq;
+                g_pres.cockpit_env_last_qpc = env_now;
+                if (g_pres.cockpit_env_warm_frames < 1000u) ++g_pres.cockpit_env_warm_frames;
+                std::memcpy(g_pres.cockpit_env_last_q, q_head_n, sizeof(q_head_n));
+                std::memcpy(g_pres.cockpit_env_last_pos, head_pos, sizeof(head_pos));
+            }
         }
         L->SetGraphicsRootSignature(g_dev.gfx_rs.Get());
         L->SetPipelineState(g_pres.pso.Get());
@@ -6749,7 +6847,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         } else {
             // Sample once per refresh before Execute. Present can block until
             // after both the warp and its edge fill have read this buffer.
-            const View v = presenter_view(std::max(qpc_now(), due), shown.cam);
+            const View v = (nb_v7_fixed && have_nb_sampled) ? nb_sampled_view : presenter_view(std::max(qpc_now(), due), shown.cam);
             view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, v, prev_cam_ptr, use_curr_color, use_cockpit_env);
             if (view_ok && v.fg_mouse) ++g_fg_mouse_own;
         }
@@ -6765,6 +6863,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             error("presenter fence signal failed", 0.0);
             break;
         }
+        bool wake_pres_latch = false;
         {
             std::lock_guard<std::mutex> lock(ps.cam_mutex);
             ps.cam = shown.cam;
@@ -6772,8 +6871,10 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             ps.fence_value = value;
             const bool nb_v7 = g_settings.no_bridge_enable && shown.cam.no_snap.valid &&
                                (shown.cam.no_snap.mouse_look || (shown.cam.no_snap.cockpit && shown.cam.no_snap.has_ring_pose));
-            ps.active = !shown.cam.grouped && !fixed_refresh && in.route != WarpRoute::clean && !nb_v7;
+            wake_pres_latch = !shown.cam.grouped && !fixed_refresh && in.route != WarpRoute::clean && !nb_v7;
+            ps.active = wake_pres_latch;
         }
+        if (wake_pres_latch && g_latch_wake) SetEvent(g_latch_wake);
         ps.held[0] = shown.color;
         ps.held[1] = shown.ui;
         ps.held[2] = shown.mask;
@@ -7222,6 +7323,9 @@ void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3
 void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
                          bool inverted, int64_t camera_qpc, const DlssMotion& motion) {
     note_ngx_list(list);
+    // v0.9.7: Skip redundant kDepthCopy dispatches on Unity's render list when 4-layer worldDepth is active
+    // (kDepthConvert reads nb_world_depth_res directly and never touches g_depth[]).
+    if (!g_fg.on && !g_settings.weapon_mask && no_bridge::has_recent_world_depth()) return;
     // The weapon mask reads it, and the warp when the game tags no depth for Streamline.
     const bool tagged = ms_since(g_sl_depth_qpc.load()) <= 1000.0 ||
                         (g_settings.fg_support && ms_since(g_snapshot_depth_qpc.load()) <= 1000.0);
