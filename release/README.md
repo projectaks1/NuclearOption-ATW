@@ -19,6 +19,20 @@ In heavy missions and full multiplayer servers, Nuclear Option is CPU bound, whi
 - **Lower Latency:** Traditional Frame Generation (DLSS FG / FSR FG) has to delay real frames so that it can interpolate between the two frames, which adds input lag. ATW extrapolates forward using real-time raw mouse input and camera rotation before displaying, reducing perceived latency rather than increasing it.
 - **Built-in In-Game Settings & Health Check (`F9`):** Configure refresh-rate pacing, mouse/HOTAS look feel, live status indicator, and diagnostics directly inside Nuclear Option — with automatic setup checks, one-click fixes (Borderless Windowed / disable DLSS FG), an explicit **Save & Apply** workflow, and a single `ATW_Logs` folder for troubleshooting.
 
+### What's New in v0.9.7
+
+- **Major Performance Clawbacks (~23% lower total ATW overhead vs v0.9.6):**
+  - **Single-Cull 4-Layer HUD & Visor Split (`HudSplitRenderPass`):** Renders aircraft-locked nose HUD and visor-locked HMD symbology inside `HUDOverlayCamera`'s single URP RenderGraph cull (eliminating 2 auxiliary URP cameras per frame).
+  - **Collider-Aware Persistent Airframe Isolation:** Keeps pure-visual own-aircraft meshes persistently isolated on Layer 29 while attached in cockpit (cutting per-frame native `GameObject.layer` mutations from ~228/frame to ~70/frame while keeping physics colliders 100% vanilla).
+  - **Zero-Hook D3D12 Worker Path & Faster GPU Pipeline:** Eliminates ReShade per-draw DX12 worker lock contention, skips redundant DLSS depth copies when 4-layer world depth is active, and restricts non-reset `cockpit_env` updates to Frame N's spherical frustum.
+  - **Event-Driven `WM_INPUT` QPC Ring Buffer:** Replaces 1 kHz presenter polling wakeups with exact hardware `WM_INPUT` timestamps in shared memory, cutting idle wakeups and eliminating `look_stop` overshoot (`18.1° → 0.0°`).
+  - *Uncapped benchmark (RTX 4070 Mobile, 2560×1600 → 120 Hz):* `+4.39` Unity base FPS (`71.89 → 76.28 FPS`), `−0.80 ms` average frame time, and `−2.64 ms` p99 frame time vs `v0.9.6`.
+- **Q-4D Hammerhead (UCAV) Nose-Sensor Isolation:** Matches `cockpitCamRender.nearClipPlane` to `mainCamera.nearClipPlane` so UCAV airframes isolate cleanly into Layer 2 without nose-cone clipping or maneuver stutter.
+- **In-Game ATW Settings, Live Warping Indicator & Unified `ATW_Logs` (`F9`):**
+  - DPI-scaled 2-tab **Settings** and **Live Status & Logs** panel with an explicit **Save & Apply** / **Discard** / **Reset Defaults** workflow and live `Reflex2Warp.ini` hot-reload.
+  - Toggleable in-flight corner status badge (`ATW WARPING Base → ATW FPS`, `STANDBY`, `OFF`) plus preserved active status while the settings menu temporarily pauses the overlay.
+  - Automatic **Preflight Health Check** with one-click *Switch to Borderless* and *Disable DLSS FG* fixes, cursor-lock safety when right-clicking Free Look, and an **Open Logs Folder (`ATW_Logs`)** button that collects all logs and configs into one folder.
+
 <details>
 <summary><strong>Under the Hood: How It Handles Nuclear Option's Cockpit</strong></summary>
 
