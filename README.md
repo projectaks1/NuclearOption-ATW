@@ -6,14 +6,28 @@ Built on a custom fork of [Reflex2Warp](https://github.com/JeanueOW/reflex2warp)
 
 ---
 
-## Features
+## Why It Works
 
-- **4-Layer Cockpit Compositor:** Independently reprojects the outside world (6-DoF + depth via NVIDIA Latewarp), your own aircraft cockpit & nose HUD (3-DoF head-relative), world-locked flight HUD & target markers (3-DoF world-relative), and static visor/corner UI (0-DoF locked) — preventing HUD shear over canopy bars and airframe ghosting.
-- **3D Depth-Reprojected Cockpit Environment Cache:** Reprojects cached cockpit snapshots from each frame's head-lean offset so fast Free Look pans fill uncovered cockpit borders cleanly without parallax jumps.
-- **Cockpit-Only Activation (Fail-Closed):** Automatically activates only when flying inside a live aircraft cockpit and completely hands presentation back to the game in menus, aircraft selection hangars, spectator views, and external/orbit cameras.
-- **Full Aircraft Coverage Including Q-4D Hammerhead (UCAV):** Automatically suppresses the full-screen UCAV pixel vignette while active and avoids nose-camera clipping on mechanical/unmanned aircraft.
-- **Built-in `NuclearOptionDLSS 0.6.4` Non-Cockpit Fix:** Automatically patches `NuclearDLSS.BuildScene` on DX12 so non-cockpit 3D cameras (hangar, external cam, menus) do not turn black or freeze on a stale cockpit frame.
-- **Resolution & Refresh-Rate Agnostic:** Adapts automatically to 1080p, 1440p, 16:10, 4K, ultrawide, and your monitor's native refresh rate.
+In heavy missions and full multiplayer servers, Nuclear Option is CPU bound, which means that FPS drops even when the GPU has headroom.
+
+**Asynchronous Timewarp (ATW)** decouples what's seen on the screen from the game's base render rate using NVIDIA Reflex 2 Frame Warp. A dedicated GPU compositor takes the latest frame alongside its depth and live aircraft/camera motion to reproject new frames at the monitor's refresh rate between simulation ticks.
+
+### Features
+
+- **High Refresh Rate in Full Multiplayer Servers:** Keeps free look and flight motion locked to the monitor's refresh rate, even in full multiplayer servers where base FPS can drop to 40–60.
+- **Reduced Stutter:** Since the compositor presents separately from the game's main thread, uneven frame times are smoothed over instead of causing freezes.
+- **Lower Latency:** Traditional Frame Generation (DLSS FG / FSR FG) has to delay real frames so that it can interpolate between the two frames, which adds input lag. ATW extrapolates forward using real-time raw mouse input and camera rotation before displaying, reducing perceived latency rather than increasing it.
+
+<details>
+<summary><strong>Under the Hood: How It Handles Nuclear Option's Cockpit</strong></summary>
+
+- **4-Layer Cockpit Compositor:** Separates and reprojects the outside world (6-DoF + depth via NVIDIA Latewarp), your own aircraft cockpit & nose HUD (3-DoF head-relative), world-locked flight HUD & target markers (3-DoF world-relative), and static visor/corner UI (0-DoF locked) — preventing HUD shear over canopy bars and airframe ghosting.
+- **3D Depth-Reprojected Cockpit Cache:** Reprojects cached cockpit snapshots from each frame's head-lean offset so fast Free Look pans fill uncovered cockpit borders cleanly.
+- **Cockpit-Only Activation (Fail-Closed):** Automatically activates only inside live aircraft cockpits and hands presentation completely back to the game in menus, hangars, spectator views, and external cameras.
+- **Built-in `NuclearOptionDLSS 0.6.4` Non-Cockpit Fix:** Patches `NuclearDLSS.BuildScene` on DX12 so non-cockpit 3D cameras (hangar, external cam, menus) do not turn black or freeze on a stale cockpit frame.
+- **Resolution & Refresh-Rate Agnostic:** Adapts automatically to 1080p, 1440p, 16:10, 4K, ultrawide, and your display's native refresh rate.
+
+</details>
 
 ---
 
@@ -27,6 +41,19 @@ Built on a custom fork of [Reflex2Warp](https://github.com/JeanueOW/reflex2warp)
 | **Graphics API** | **DirectX 12** (`Play Nuclear Option (DirectX 12)` in Steam, or `-force-d3d12`) |
 | **Window Mode** | **Borderless Windowed** (exclusive fullscreen disables DirectComposition own-presentation) |
 | **Game Version** | Tested on Nuclear Option `0.35.4` (Unity `6000.3.28f1` URP) |
+
+---
+
+## Tested On
+
+| Component | Test System |
+| :--- | :--- |
+| **OS** | Windows 11 (64-bit) |
+| **CPU** | AMD Ryzen AI 9 HX 370 |
+| **GPU** | NVIDIA GeForce RTX 4070 Mobile (90W TGP) |
+| **RAM** | 32 GB LPDDR5X @ 7500 MT/s |
+| **NVIDIA Driver** | Game Ready 591.74 |
+| **Game Version** | Nuclear Option `0.35.4` (DX12, Borderless Windowed) |
 
 ---
 
@@ -110,6 +137,9 @@ If you install this mod through **[NOMM](https://github.com/Combat787/NOMM)**:
 
 ## Known Limitations & Disclaimers
 
+- **Q-4D Hammerhead (UCAV) stutter:** The Q-4D Hammerhead currently exhibits noticeable stuttering while ATW is active.
+- **Clouds & distant terrain stutter:** Volumetric clouds and distant ground/horizon geometry can stutter or shimmer during rapid camera or aircraft motion.
+- **Mod compatibility:** Not tested with any mods other than the prerequisites explicitly listed above (`NuclearOptionDLSS` v0.6.4 and ReShade 6.9+ with full add-on support).
 - **Unsigned binaries:** `reflex2warp.addon64`, `reflex2warp_input.exe`, and `NuclearOptionWarpBridge.dll` are unsigned community binaries and may trigger Windows Defender SmartScreen warnings. Verify file hashes against `SHA256SUMS.txt`.
 - **Overlays (RTSS / MSI Afterburner / Discord):** Third-party overlays that intercept DirectComposition can force `reflex2warp` to fall back from own-presentation to in-band warping. Disable RTSS for `NuclearOption.exe` for best results.
 - **Multiplayer / Anti-Cheat:** `reflex2warp.addon64` hooks D3D12, DXGI, NGX, and NvAPI, and `reflex2warp_input.exe` reads raw mouse input. While Nuclear Option currently uses `ModLoaderDetector` rather than kernel anti-cheat, use in online sessions at your own discretion and **never** reuse these binaries in games with anti-cheat.
