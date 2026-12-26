@@ -17,7 +17,7 @@ In heavy missions and full multiplayer servers, Nuclear Option is CPU bound, whi
 - **High Refresh Rate in Full Multiplayer Servers:** Keeps free look and flight motion locked to the monitor's refresh rate, even in full multiplayer servers where base FPS can drop to 40–60.
 - **Reduced Stutter:** Since the compositor presents separately from the game's main thread, uneven frame times are smoothed over instead of causing freezes.
 - **Lower Latency:** Traditional Frame Generation (DLSS FG / FSR FG) has to delay real frames so that it can interpolate between the two frames, which adds input lag. ATW extrapolates forward using real-time raw mouse input and camera rotation before displaying, reducing perceived latency rather than increasing it.
-- **Built-in In-Game Settings & Health Check (`F9`):** Configure presets, refresh-rate pacing, mouse/HOTAS look feel, and diagnostics directly inside Nuclear Option — with automatic setup checks, one-click fixes (Borderless Windowed / disable DLSS FG), and live config reload without ever needing to open ReShade's menu.
+- **Built-in In-Game Settings & Health Check (`F9`):** Configure refresh-rate pacing, mouse/HOTAS look feel, live status indicator, and diagnostics directly inside Nuclear Option — with automatic setup checks, one-click fixes (Borderless Windowed / disable DLSS FG), an explicit **Save & Apply** workflow, and a single `ATW_Logs` folder for troubleshooting.
 
 <details>
 <summary><strong>Under the Hood: How It Handles Nuclear Option's Cockpit</strong></summary>
@@ -95,7 +95,7 @@ Install these three prerequisites first:
    - **Display Mode:** Borderless Windowed
    - **DLSS Super Resolution:** **Quality** or **DLAA** (required so NGX/DLSS initializes; you can also test DLSS Off with DLAA/Reflex active)
    - **DLSS Frame Generation:** **Off** (recommended — ATW replaces Frame Generation for lower-latency cockpit reprojection)
-4. Press **`F9`** (or click the **ATW Settings [F9]** button at the top of the Main/Pause menu) to verify your **Preflight Health Check** is green and pick a one-click preset — no ReShade menu required. Enter any aircraft cockpit and ATW engages automatically.
+4. Press **`F9`** (or click the **ATW Settings [F9]** button at the top of the Main/Pause menu) to verify your **Preflight Health Check** is green and adjust any settings. Enter any aircraft cockpit and watch the live corner indicator confirm ATW is actively warping frames.
 
 ### Installing via NOMM (Nuclear Option Mod Manager)
 
@@ -118,9 +118,10 @@ If you install this mod through **[NOMM](https://github.com/Combat787/NOMM)**:
 
 Press **`F9`** anywhere in-game (or click the unobtrusive **ATW Settings [F9]** pill at the top of the Main Menu or Pause Menu) to open the built-in **ATW Settings** panel. It provides:
 
-- **Live Preflight Health Check** with plain-English status and one-click fixes (e.g., *Switch to Borderless* and *Disable DLSS FG*).
-- **One-Click Presets** (*Smooth 120 Hz*, *Monitor Refresh*, *GPU Headroom*, and *Gamepad / HOTAS*) that apply live without restarting.
-- **Easy Setup, Advanced Tuning, and Live Status & Help** tabs — including a **Copy Diagnostic Report** button for troubleshooting.
+- **Live Warping Indicator & Status:** A toggleable corner indicator in flight showing when ATW is actively warping (`Base FPS → ATW FPS`), in Standby, or Off — and clear active status even while the settings menu temporarily pauses the overlay.
+- **Preflight Health Check** with plain-English status and one-click fixes (e.g., *Switch to Borderless* and *Disable DLSS FG*).
+- **Explicit Save & Apply Settings** for presenter refresh pacing, base FPS cap, mouse vs HOTAS look mode, sensitivity scaling, and reprojection tuning.
+- **Unified Logs Folder (`ATW_Logs`):** Click **Open Logs Folder** to collect `BepInEx_LogOutput.log`, `ReShade.log`, `Reflex2Warp.ini`, `NuclearOptionWarpBridge.cfg`, and a fresh `ATW_Diagnostic_Summary.txt` into one folder.
 
 | Hotkey | Action |
 | :--- | :--- |

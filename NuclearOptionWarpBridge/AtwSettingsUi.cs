@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -13,9 +14,9 @@ using UnityEngine.Rendering;
 namespace NuclearOptionWarpBridge
 {
     /// <summary>
-    /// Accessible, DPI-scaled in-game Settings & Preflight Health UI for Nuclear Option ATW.
-    /// Designed so unfamiliar players can configure, troubleshoot, and tune ATW entirely in-game
-    /// (via F9 or the unobtrusive menu pill) without ever opening ReShade's developer menu.
+    /// Accessible, DPI-scaled in-game Settings, Live Warping Indicator, and Logs UI
+    /// for Nuclear Option ATW. Uses an explicit Save &amp; Apply workflow and gathers all
+    /// troubleshooting logs into a single ATW_Logs folder.
     /// </summary>
     internal sealed class AtwSettingsUi : IDisposable
     {
@@ -35,15 +36,54 @@ namespace NuclearOptionWarpBridge
             public ConfigEntry<float> ViewSensScale;
             public ConfigEntry<bool> FpsIndependentLook;
             public ConfigEntry<bool> ReduceCanopyGlare;
-            public ConfigEntry<bool> FourLayerCompositor;
-            public ConfigEntry<bool> SeparateOwnAircraft;
-            public ConfigEntry<bool> SplitAircraftHud;
-            public ConfigEntry<bool> SplitVisorHmd;
-            public ConfigEntry<bool> WarpFlightHud;
             public ConfigEntry<string> MenuHotkey;
             public ConfigEntry<bool> ShowMenuButton;
+            public ConfigEntry<bool> ShowStatusHud;
+            public ConfigEntry<string> StatusHudCorner;
             public ConfigEntry<bool> FirstRunHintShown;
             public Action SaveConfig;
+            public Action<bool> OnOpenStateChanged;
+        }
+
+        private struct EditableSettings
+        {
+            // Reflex2Warp.ini settings
+            public bool AtwEnabled;
+            public int PresentFpsCap;
+            public int CleanWarpMode;
+            public bool Translate6Dof;
+            public float EdgeBlur;
+            public float MaxHorizonMs;
+            public float MotionStrength;
+
+            // BepInEx plugin settings
+            public int TargetBaseFps;
+            public bool FpsIndependentLook;
+            public float ViewSensScale;
+            public bool ReduceCanopyGlare;
+            public bool ShowStatusHud;
+            public string StatusHudCorner;
+            public bool ShowMenuButton;
+            public string MenuHotkey;
+
+            public bool EqualsSettings(in EditableSettings o)
+            {
+                return AtwEnabled == o.AtwEnabled &&
+                       PresentFpsCap == o.PresentFpsCap &&
+                       CleanWarpMode == o.CleanWarpMode &&
+                       Translate6Dof == o.Translate6Dof &&
+                       Mathf.Abs(EdgeBlur - o.EdgeBlur) < 0.005f &&
+                       Mathf.Abs(MaxHorizonMs - o.MaxHorizonMs) < 0.25f &&
+                       Mathf.Abs(MotionStrength - o.MotionStrength) < 0.005f &&
+                       TargetBaseFps == o.TargetBaseFps &&
+                       FpsIndependentLook == o.FpsIndependentLook &&
+                       Mathf.Abs(ViewSensScale - o.ViewSensScale) < 0.005f &&
+                       ReduceCanopyGlare == o.ReduceCanopyGlare &&
+                       ShowStatusHud == o.ShowStatusHud &&
+                       string.Equals(StatusHudCorner ?? "TopRight", o.StatusHudCorner ?? "TopRight", StringComparison.OrdinalIgnoreCase) &&
+                       ShowMenuButton == o.ShowMenuButton &&
+                       string.Equals(MenuHotkey ?? "F9", o.MenuHotkey ?? "F9", StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         private readonly BridgeBindings _cfg;
@@ -51,9 +91,9 @@ namespace NuclearOptionWarpBridge
         private readonly StatusMemoryReader _statusReader = new StatusMemoryReader();
 
         private bool _isOpen;
-        private int _activeTab; // 0 = Easy Setup, 1 = Advanced, 2 = Live Status & Help
+        private int _activeTab; // 0 = Settings, 1 = Live Status & Logs
         private Vector2 _scrollPos;
-        private Rect _windowRect = new Rect(0, 0, 740, 650);
+        private Rect _windowRect = new Rect(0, 0, 760, 680);
         private bool _windowInitialized;
         private float _lastScale = -1f;
         private int _lastScreenW;
@@ -62,30 +102,31 @@ namespace NuclearOptionWarpBridge
         private bool _hotkeyWasDown;
         private bool _escWasDown;
 
-        // First-run welcome banner (dismissed permanently once acknowledged or menu opened)
+        // First-run banner & confirmation toast
         private float _firstRunBannerUntil = -1f;
         private string _toastText;
         private float _toastUntil;
 
-        // Live status & INI mirror
+        // Live status & pre-menu snapshot (so opening the menu doesn't make ATW look "off"!)
         private AtwLiveStatus _liveStatus;
         private float _nextPollTime;
         private uint _lastSyncedConfigGen;
         private bool _iniLoaded;
         private string _resolvedIniPath;
+        private bool _wasWarpingBeforeOpen;
+        private bool _wasOverlayBeforeOpen;
+        private bool _wasInCockpitBeforeOpen;
+        private float _preOpenGameFps;
+        private float _preOpenPresentedFps;
+        private bool _preOpenCleanWarp;
+        private float _lastActiveWarpTime = -999f;
+        private float _lastActiveGameFps;
+        private float _lastActivePresentedFps;
+        private bool _lastActiveOverlay;
 
-        // Cached editable Reflex2Warp.ini fields
-        private bool _r2wEnabled = true;
-        private int _r2wPresentFpsCap;
-        private int _r2wCleanWarp = 1;
-        private int _r2wQueuedFrames = 1;
-        private bool _r2wTranslate = true;
-        private float _r2wEdgeBlur = 1.0f;
-        private float _r2wLatencyReduction = 1.0f;
-        private float _r2wMaxHorizonMs = 34.0f;
-        private float _r2wStrength = 1.0f;
-        private bool _iniWritePending;
-        private float _iniWriteAtTime;
+        // Applied vs Draft settings (Save & Apply model)
+        private EditableSettings _applied;
+        private EditableSettings _draft;
 
         // NuclearOptionDLSS live reflection (for Preflight Health Check + one-click DLSS FG disable)
         private bool _dlssReflectInit;
@@ -108,7 +149,7 @@ namespace NuclearOptionWarpBridge
         private bool _stylesInit;
         private Texture2D _texBgDark;
         private Texture2D _texCard;
-        private Texture2D _texCardBorder;
+        private Texture2D _texFooter;
         private Texture2D _texBtn;
         private Texture2D _texBtnHover;
         private Texture2D _texBtnActive;
@@ -117,6 +158,10 @@ namespace NuclearOptionWarpBridge
         private Texture2D _texBtnRed;
         private Texture2D _texPill;
         private Texture2D _texPillHover;
+        private Texture2D _texHudOk;
+        private Texture2D _texHudWarn;
+        private Texture2D _texHudMuted;
+        private Texture2D _texHudErr;
         private Texture2D _texBannerOk;
         private Texture2D _texBannerWarn;
         private Texture2D _texBannerErr;
@@ -125,6 +170,7 @@ namespace NuclearOptionWarpBridge
 
         private GUIStyle _winStyle;
         private GUIStyle _cardStyle;
+        private GUIStyle _footerStyle;
         private GUIStyle _titleStyle;
         private GUIStyle _subtitleStyle;
         private GUIStyle _sectionStyle;
@@ -139,10 +185,13 @@ namespace NuclearOptionWarpBridge
         private GUIStyle _tabStyle;
         private GUIStyle _tabActiveStyle;
         private GUIStyle _pillStyle;
+        private GUIStyle _hudOkStyle;
+        private GUIStyle _hudWarnStyle;
+        private GUIStyle _hudMutedStyle;
+        private GUIStyle _hudErrStyle;
         private GUIStyle _bannerOkStyle;
         private GUIStyle _bannerWarnStyle;
         private GUIStyle _bannerErrStyle;
-        private GUIStyle _badgeStyle;
         private GUIStyle _sliderStyle;
         private GUIStyle _sliderThumbStyle;
 
@@ -154,30 +203,33 @@ namespace NuclearOptionWarpBridge
             _log = log;
             _gameRootDir = ResolveGameRoot();
             _resolvedIniPath = FindReflex2WarpIniPath();
-            LoadIniValues();
+            LoadAppliedFromConfigsAndIni();
+            _draft = _applied;
             if (!_cfg.FirstRunHintShown.Value)
                 _firstRunBannerUntil = Time.realtimeSinceStartup + 14f;
         }
+
+        private bool HasUnsavedChanges => !_draft.EqualsSettings(in _applied);
 
         public void Update(bool inLiveCockpit, bool isPaused)
         {
             float now = Time.realtimeSinceStartup;
 
-            // 1. Poll hotkey (edge-triggered, works regardless of Unity Input System / Rewired)
+            // 1. Edge-triggered hotkey (works regardless of Unity Input System / Rewired)
             if (Application.isFocused)
             {
                 int vk = ParseHotkeyVk(_cfg.MenuHotkey.Value);
                 bool down = vk > 0 && (GetAsyncKeyState(vk) & 0x8000) != 0;
                 if (down && !_hotkeyWasDown)
                 {
-                    SetOpen(!_isOpen);
+                    SetOpen(!_isOpen, inLiveCockpit);
                 }
                 _hotkeyWasDown = down;
 
                 bool escDown = (GetAsyncKeyState(VkEscape) & 0x8000) != 0;
                 if (_isOpen && escDown && !_escWasDown)
                 {
-                    SetOpen(false);
+                    SetOpen(false, inLiveCockpit);
                 }
                 _escWasDown = escDown;
             }
@@ -194,37 +246,47 @@ namespace NuclearOptionWarpBridge
                 if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
             }
 
-            // 3. Flush debounced Reflex2Warp.ini writes cleanly
-            if (_iniWritePending && now >= _iniWriteAtTime)
-            {
-                _iniWritePending = false;
-                WriteIniValues();
-            }
-
-            // 4. Poll live status from reflex2warp.addon64 when open or when menu pill is visible
-            bool needPoll = _isOpen || (_cfg.ShowMenuButton.Value && (!inLiveCockpit || isPaused));
+            // 3. Poll live status from reflex2warp.addon64 when menu open, status HUD visible, or menu pill visible
+            bool needPoll = _isOpen || _cfg.ShowStatusHud.Value || (_cfg.ShowMenuButton.Value && (!inLiveCockpit || isPaused));
             if (needPoll && now >= _nextPollTime)
             {
-                _nextPollTime = now + (_isOpen ? 0.25f : 1.0f);
+                _nextPollTime = now + (_isOpen ? 0.25f : 0.45f);
                 if (_statusReader.TryRead(out AtwLiveStatus st))
                 {
                     _liveStatus = st;
                     if (!string.IsNullOrEmpty(st.IniPath) && File.Exists(st.IniPath))
                         _resolvedIniPath = st.IniPath;
 
+                    if (st.Fresh && (st.Warping || st.OverlayShown))
+                    {
+                        _lastActiveWarpTime = now;
+                        _lastActiveGameFps = st.GameFps;
+                        _lastActivePresentedFps = st.PresentedFps;
+                        _lastActiveOverlay = st.OverlayShown;
+                    }
+
                     // Sync live INI values when reflex2warp changed them externally (e.g. user pressed F7)
-                    if (st.Fresh && st.ConfigGeneration != 0 && st.ConfigGeneration != _lastSyncedConfigGen && !_iniWritePending)
+                    if (st.Fresh && st.ConfigGeneration != 0 && st.ConfigGeneration != _lastSyncedConfigGen)
                     {
                         _lastSyncedConfigGen = st.ConfigGeneration;
-                        _r2wEnabled = st.Enabled;
-                        _r2wPresentFpsCap = st.PresentFpsCap;
-                        _r2wCleanWarp = Mathf.Clamp(st.CleanWarpMode, 0, 2);
-                        _r2wQueuedFrames = Mathf.Clamp(st.PresentQueuedFrames, 1, 3);
-                        _r2wTranslate = st.NoBridgeTranslate;
-                        _r2wEdgeBlur = Mathf.Clamp(st.EdgeBlur, 0f, 2f);
-                        _r2wLatencyReduction = Mathf.Clamp01(st.LatencyReduction);
-                        _r2wMaxHorizonMs = Mathf.Clamp(st.NoBridgeMaxHorizonMs, 0f, 80f);
-                        _r2wStrength = Mathf.Clamp(st.NoBridgeStrength, 0f, 1.5f);
+                        bool hadUnsaved = HasUnsavedChanges;
+                        _applied.AtwEnabled = st.Enabled;
+                        _applied.PresentFpsCap = st.PresentFpsCap;
+                        _applied.CleanWarpMode = Mathf.Clamp(st.CleanWarpMode, 0, 2);
+                        _applied.Translate6Dof = st.NoBridgeTranslate;
+                        _applied.EdgeBlur = Mathf.Clamp(st.EdgeBlur, 0f, 2f);
+                        _applied.MaxHorizonMs = Mathf.Clamp(st.NoBridgeMaxHorizonMs, 0f, 80f);
+                        _applied.MotionStrength = Mathf.Clamp(st.NoBridgeStrength, 0f, 1.5f);
+                        if (!hadUnsaved)
+                        {
+                            _draft.AtwEnabled = _applied.AtwEnabled;
+                            _draft.PresentFpsCap = _applied.PresentFpsCap;
+                            _draft.CleanWarpMode = _applied.CleanWarpMode;
+                            _draft.Translate6Dof = _applied.Translate6Dof;
+                            _draft.EdgeBlur = _applied.EdgeBlur;
+                            _draft.MaxHorizonMs = _applied.MaxHorizonMs;
+                            _draft.MotionStrength = _applied.MotionStrength;
+                        }
                         _iniLoaded = true;
                     }
                 }
@@ -242,10 +304,13 @@ namespace NuclearOptionWarpBridge
             }
         }
 
-        public void SetOpen(bool open)
+        public void SetOpen(bool open, bool inLiveCockpit = false)
         {
             if (_isOpen == open) return;
             _isOpen = open;
+            // Notify Plugin immediately BEFORE touching CursorManager so CursorManager.set_Visible prefix sees exact state!
+            try { _cfg.OnOpenStateChanged?.Invoke(open); } catch { }
+
             if (open)
             {
                 if (!_cfg.FirstRunHintShown.Value)
@@ -253,31 +318,41 @@ namespace NuclearOptionWarpBridge
                     _cfg.FirstRunHintShown.Value = true;
                     _firstRunBannerUntil = -1f;
                 }
-                if (!_iniLoaded) LoadIniValues();
+
+                // Snapshot whether ATW was actively warping right before this menu paused the overlay!
+                float now = Time.realtimeSinceStartup;
+                bool recentlyWarping = (now - _lastActiveWarpTime) <= 1.75f;
+                bool liveWarping = _liveStatus.Connected && _liveStatus.Fresh && (_liveStatus.Warping || _liveStatus.OverlayShown);
+                _wasInCockpitBeforeOpen = inLiveCockpit;
+                _wasWarpingBeforeOpen = liveWarping || (inLiveCockpit && recentlyWarping);
+                _wasOverlayBeforeOpen = liveWarping ? _liveStatus.OverlayShown : _lastActiveOverlay;
+                _preOpenGameFps = liveWarping && _liveStatus.GameFps > 1f ? _liveStatus.GameFps : _lastActiveGameFps;
+                _preOpenPresentedFps = liveWarping && _liveStatus.PresentedFps > 1f ? _liveStatus.PresentedFps : _lastActivePresentedFps;
+                _preOpenCleanWarp = _liveStatus.CleanWarpActive;
+
+                if (!_iniLoaded) LoadAppliedFromConfigsAndIni();
+                if (!HasUnsavedChanges) _draft = _applied;
+
                 RefreshDiskChecks();
                 _nextPollTime = 0f;
+                try { CursorManager.Refresh(); } catch { }
                 Cursor.visible = true;
                 Cursor.lockState = CursorLockMode.None;
             }
             else
             {
-                if (_iniWritePending)
-                {
-                    _iniWritePending = false;
-                    WriteIniValues();
-                }
                 try { CursorManager.Refresh(); } catch { }
             }
         }
 
         public void OnGUI(bool inLiveCockpit, bool isPaused)
         {
+            bool showStatusHud = !_isOpen && _cfg.ShowStatusHud.Value;
             bool showPill = !_isOpen && _cfg.ShowMenuButton.Value && (!inLiveCockpit || isPaused);
             bool showFirstRun = !_isOpen && _firstRunBannerUntil > 0f && Time.realtimeSinceStartup < _firstRunBannerUntil;
-            bool showToast = !_isOpen && !string.IsNullOrEmpty(_toastText) && Time.realtimeSinceStartup < _toastUntil;
+            bool showToast = !string.IsNullOrEmpty(_toastText) && Time.realtimeSinceStartup < _toastUntil;
 
-            // Zero cost when actively flying in cockpit with menu closed!
-            if (!_isOpen && !showPill && !showFirstRun && !showToast)
+            if (!_isOpen && !showStatusHud && !showPill && !showFirstRun && !showToast)
                 return;
 
             EnsureStyles();
@@ -298,997 +373,1274 @@ namespace NuclearOptionWarpBridge
             }
 
             Matrix4x4 prevMatrix = GUI.matrix;
-            GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1f));
+            GUI.matrix = Matrix4x4.TRS(Vector3.zero, Quaternion.identity, new Vector3(scale, scale, 1f));
+            int prevDepth = GUI.depth;
+            GUI.depth = -2000;
+
             try
             {
+                if (showStatusHud)
+                    DrawLiveStatusHudBadge(virtW, virtH, inLiveCockpit);
+
                 if (showPill)
-                    DrawMenuPill(virtW);
+                    DrawMenuPill(virtW, inLiveCockpit);
 
                 if (showFirstRun)
-                    DrawFirstRunToast(virtW, virtH);
-                else if (showToast)
-                    DrawQuickToast(virtW, virtH, _toastText);
+                    DrawFirstRunBanner(virtW, showPill ? 52f : 16f, inLiveCockpit);
 
                 if (_isOpen)
                 {
-                    _windowRect.width = Mathf.Min(760f, virtW - 32f);
-                    _windowRect.height = Mathf.Min(680f, virtH - 32f);
-                    _windowRect = GUI.Window(987654, _windowRect, DrawMainWindow, GUIContent.none, _winStyle);
+                    Color prevColor = GUI.color;
+                    GUI.color = new Color(0f, 0f, 0f, 0.40f);
+                    GUI.DrawTexture(new Rect(0, 0, virtW, virtH), Texture2D.whiteTexture);
+                    GUI.color = prevColor;
+
+                    _windowRect = GUI.Window(948271, _windowRect, DrawWindow, GUIContent.none, _winStyle);
                     _windowRect.x = Mathf.Clamp(_windowRect.x, 8f, Mathf.Max(8f, virtW - _windowRect.width - 8f));
                     _windowRect.y = Mathf.Clamp(_windowRect.y, 8f, Mathf.Max(8f, virtH - _windowRect.height - 8f));
                 }
+
+                if (showToast)
+                    DrawToast(virtW, virtH);
             }
             finally
             {
+                GUI.depth = prevDepth;
                 GUI.matrix = prevMatrix;
             }
         }
 
-        private void DrawMenuPill(float virtW)
+        private void DrawLiveStatusHudBadge(float virtW, float virtH, bool inLiveCockpit)
         {
-            string hk = HotkeyDisplayName(_cfg.MenuHotkey.Value);
-            GetHealthSummary(out bool hasErr, out bool hasWarn, out _);
+            string label;
+            GUIStyle style;
 
-            string dotColor = hasErr ? "#EF4444" : (hasWarn ? "#F59E0B" : (_r2wEnabled ? "#22C55E" : "#94A3B8"));
-            string label = hasErr
-                ? $"<color={dotColor}>●</color>  ATW Setup Needed  [{hk}]"
-                : (hasWarn
-                    ? $"<color={dotColor}>●</color>  ATW Check Settings  [{hk}]"
-                    : (_r2wEnabled
-                        ? $"<color={dotColor}>●</color>  ATW Settings  [{hk}]"
-                        : $"<color={dotColor}>●</color>  ATW Off  [{hk}]"));
-
-            float pw = 235f;
-            float ph = 30f;
-            Rect r = new Rect((virtW - pw) * 0.5f, 10f, pw, ph);
-            if (GUI.Button(r, label, _pillStyle))
+            if (!_liveStatus.Connected || !_liveStatus.Fresh)
             {
-                SetOpen(true);
+                label = "●  ATW: NOT CONNECTED";
+                style = _hudErrStyle;
+            }
+            else if (!_liveStatus.Enabled)
+            {
+                label = "●  ATW: OFF (F7)";
+                style = _hudWarnStyle;
+            }
+            else if (_liveStatus.OverlayShown && _liveStatus.Warping)
+            {
+                if (_liveStatus.GameFps > 1f && _liveStatus.PresentedFps > 1f)
+                    label = $"●  ATW WARPING  {_liveStatus.GameFps:F0} → {_liveStatus.PresentedFps:F0} FPS";
+                else
+                    label = "●  ATW WARPING";
+                style = _hudOkStyle;
+            }
+            else if (_liveStatus.Warping)
+            {
+                if (_liveStatus.GameFps > 1f)
+                    label = $"●  ATW ACTIVE (IN-BAND)  {_liveStatus.GameFps:F0} FPS";
+                else
+                    label = "●  ATW ACTIVE (IN-BAND)";
+                style = _hudWarnStyle;
+            }
+            else if (inLiveCockpit)
+            {
+                label = _liveStatus.FgOn ? "●  ATW: PAUSED (DLSS FG ON)" : "●  ATW: STANDBY (COCKPIT)";
+                style = _liveStatus.FgOn ? _hudWarnStyle : _hudMutedStyle;
+            }
+            else
+            {
+                label = "●  ATW: STANDBY";
+                style = _hudMutedStyle;
+            }
+
+            Vector2 size = style.CalcSize(new GUIContent(label));
+            float w = Mathf.Max(155f, size.x + 18f);
+            float h = 25f;
+            float margin = 12f;
+
+            string corner = _cfg.StatusHudCorner != null ? (_cfg.StatusHudCorner.Value ?? "TopRight") : "TopRight";
+            float x = virtW - w - margin;
+            float y = margin;
+            if (string.Equals(corner, "TopLeft", StringComparison.OrdinalIgnoreCase))
+            {
+                x = margin;
+                y = margin;
+            }
+            else if (string.Equals(corner, "BottomLeft", StringComparison.OrdinalIgnoreCase))
+            {
+                x = margin;
+                y = virtH - h - margin;
+            }
+            else if (string.Equals(corner, "BottomRight", StringComparison.OrdinalIgnoreCase))
+            {
+                x = virtW - w - margin;
+                y = virtH - h - margin;
+            }
+
+            GUI.Box(new Rect(x, y, w, h), label, style);
+        }
+
+        private void DrawMenuPill(float virtW, bool inLiveCockpit)
+        {
+            string hk = string.IsNullOrEmpty(_cfg.MenuHotkey.Value) ? "F9" : _cfg.MenuHotkey.Value;
+            string dot;
+            if (_liveStatus.Connected && _liveStatus.Fresh)
+                dot = _liveStatus.Enabled ? "<color=#5EE698>●</color>" : "<color=#F2B84B>●</color>";
+            else
+                dot = "<color=#F26D6D>●</color>";
+
+            string text = $"{dot}  ATW Settings [{hk}]";
+            float w = 178f;
+            float h = 28f;
+            Rect r = new Rect((virtW - w) * 0.5f, 12f, w, h);
+            if (GUI.Button(r, text, _pillStyle))
+            {
+                SetOpen(true, inLiveCockpit);
             }
         }
 
-        private void DrawFirstRunToast(float virtW, float virtH)
+        private void DrawFirstRunBanner(float virtW, float y, bool inLiveCockpit)
         {
-            string hk = HotkeyDisplayName(_cfg.MenuHotkey.Value);
-            float w = 520f;
-            float h = 56f;
-            Rect r = new Rect((virtW - w) * 0.5f, virtH - h - 22f, w, h);
+            string hk = string.IsNullOrEmpty(_cfg.MenuHotkey.Value) ? "F9" : _cfg.MenuHotkey.Value;
+            float w = Mathf.Min(540f, virtW - 40f);
+            float h = 44f;
+            Rect r = new Rect((virtW - w) * 0.5f, y, w, h);
             GUI.Box(r, GUIContent.none, _bannerOkStyle);
-            GUILayout.BeginArea(new Rect(r.x + 14f, r.y + 8f, r.width - 28f, r.height - 16f));
-            GUILayout.BeginHorizontal();
-            GUILayout.BeginVertical();
-            GUILayout.Label("<b>Nuclear Option ATW v0.9.7 Ready</b>", _labelStyle);
-            GUILayout.Label($"Press <b>{hk}</b> anytime (or click <b>ATW Settings</b> in menus) to tune smoothness & controls.", _mutedStyle);
-            GUILayout.EndVertical();
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button("Open", _btnActiveStyle, GUILayout.Width(68f), GUILayout.Height(32f)))
+
+            Rect txt = new Rect(r.x + 14f, r.y + 5f, r.width - 150f, r.height - 10f);
+            GUI.Label(txt, $"<b>Nuclear Option ATW v0.9.7 Ready</b>\nPress <b>{hk}</b> anytime to open ATW Settings &amp; Health Check.", _labelStyle);
+
+            if (GUI.Button(new Rect(r.xMax - 134f, r.y + 8f, 84f, 28f), "Open", _btnGreenStyle))
             {
-                SetOpen(true);
-            }
-            if (GUILayout.Button("OK", _btnStyle, GUILayout.Width(44f), GUILayout.Height(32f)))
-            {
-                _cfg.FirstRunHintShown.Value = true;
                 _firstRunBannerUntil = -1f;
+                SetOpen(true, inLiveCockpit);
             }
-            GUILayout.EndHorizontal();
-            GUILayout.EndArea();
+            if (GUI.Button(new Rect(r.xMax - 44f, r.y + 8f, 32f, 28f), "✕", _btnStyle))
+            {
+                _firstRunBannerUntil = -1f;
+                _cfg.FirstRunHintShown.Value = true;
+                _cfg.SaveConfig?.Invoke();
+            }
         }
 
-        private void DrawQuickToast(float virtW, float virtH, string msg)
+        private void DrawToast(float virtW, float virtH)
         {
-            float w = 420f;
-            float h = 36f;
-            Rect r = new Rect((virtW - w) * 0.5f, virtH - h - 22f, w, h);
-            GUI.Box(r, msg, _bannerOkStyle);
+            float w = Mathf.Min(480f, virtW - 40f);
+            float h = 34f;
+            Rect r = new Rect((virtW - w) * 0.5f, virtH - 56f, w, h);
+            GUI.Box(r, _toastText, _bannerOkStyle);
         }
 
-        private void DrawMainWindow(int id)
+        private void ShowToast(string msg, float seconds = 3.2f)
         {
-            // Drag handle along top header bar
-            GUI.DragWindow(new Rect(0f, 0f, _windowRect.width - 110f, 44f));
+            _toastText = msg;
+            _toastUntil = Time.realtimeSinceStartup + seconds;
+        }
 
-            GUILayout.BeginVertical();
-
-            // --- HEADER ---
+        private void DrawWindow(int id)
+        {
+            // Header bar (draggable)
             GUILayout.BeginHorizontal();
             GUILayout.BeginVertical();
-            GUILayout.Label("Nuclear Option ATW  <color=#60A5FA>v0.9.7</color>", _titleStyle);
-            GUILayout.Label("6-DoF Cockpit Asynchronous Timewarp  •  No ReShade menu needed", _subtitleStyle);
+            GUILayout.Label("Nuclear Option ATW  <color=#7CC4FA>v0.9.7</color>", _titleStyle);
+            GUILayout.Label("Asynchronous Timewarp Settings, Health Check & Logs", _subtitleStyle);
             GUILayout.EndVertical();
             GUILayout.FlexibleSpace();
 
-            DrawLiveStatusBadge();
+            // Live Warping State Pill (preserves active warping status while menu temporarily pauses overlay!)
+            DrawHeaderStatusChip();
             GUILayout.Space(8f);
-            if (GUILayout.Button("Close  [Esc]", _btnStyle, GUILayout.Width(96f), GUILayout.Height(32f)))
+            if (GUILayout.Button("✕  Close", _btnStyle, GUILayout.Width(84f), GUILayout.Height(30f)))
             {
                 SetOpen(false);
             }
             GUILayout.EndHorizontal();
 
-            GUILayout.Space(8f);
-
-            // --- PREFLIGHT HEALTH CHECK BANNER ---
-            DrawPreflightBanner();
+            GUI.DragWindow(new Rect(0, 0, _windowRect.width - 100f, 52f));
 
             GUILayout.Space(8f);
 
-            // --- TABS ---
+            // Tabs (2 clean tabs)
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Easy Setup", _activeTab == 0 ? _tabActiveStyle : _tabStyle, GUILayout.Height(32f))) _activeTab = 0;
+            if (GUILayout.Button("Settings", _activeTab == 0 ? _tabActiveStyle : _tabStyle, GUILayout.Height(32f))) _activeTab = 0;
             GUILayout.Space(6f);
-            if (GUILayout.Button("Advanced Tuning", _activeTab == 1 ? _tabActiveStyle : _tabStyle, GUILayout.Height(32f))) _activeTab = 1;
-            GUILayout.Space(6f);
-            if (GUILayout.Button("Live Status & Help", _activeTab == 2 ? _tabActiveStyle : _tabStyle, GUILayout.Height(32f))) _activeTab = 2;
+            if (GUILayout.Button("Live Status & Logs", _activeTab == 1 ? _tabActiveStyle : _tabStyle, GUILayout.Height(32f))) _activeTab = 1;
             GUILayout.EndHorizontal();
 
             GUILayout.Space(8f);
 
-            // --- SCROLLABLE CONTENT ---
-            _scrollPos = GUILayout.BeginScrollView(_scrollPos, GUILayout.ExpandHeight(true));
-            if (_activeTab == 0)
-                DrawEasySetupTab();
-            else if (_activeTab == 1)
-                DrawAdvancedTab();
-            else
-                DrawStatusHelpTab();
+            // Scrollable body
+            _scrollPos = GUILayout.BeginScrollView(_scrollPos, false, false, GUILayout.ExpandHeight(true));
+            if (_activeTab == 0) DrawSettingsTab();
+            else DrawStatusAndLogsTab();
             GUILayout.EndScrollView();
 
-            // --- FOOTER ---
-            GUILayout.Space(6f);
-            GUILayout.BeginHorizontal();
-            string hk = HotkeyDisplayName(_cfg.MenuHotkey.Value);
-            string footerMsg = (!string.IsNullOrEmpty(_toastText) && Time.realtimeSinceStartup < _toastUntil)
-                ? $"<color=#4ADE80>✓ {_toastText}</color>"
-                : $"Hotkeys: <b>{hk}</b> Settings Menu  •  <b>F7</b> Toggle ATW On/Off  •  Changes apply live automatically";
-            GUILayout.Label(footerMsg, _mutedStyle);
-            GUILayout.EndHorizontal();
+            GUILayout.Space(8f);
 
-            GUILayout.EndVertical();
+            // Pinned Save & Apply Footer Bar
+            DrawSaveApplyFooter();
         }
 
-        private void DrawLiveStatusBadge()
+        private void DrawHeaderStatusChip()
         {
             string badgeText;
-            GUIStyle style = _badgeStyle;
+            GUIStyle chipStyle;
             if (!_liveStatus.Connected || !_liveStatus.Fresh)
             {
-                badgeText = "<color=#F59E0B>● Add-on Not Detected</color>";
+                badgeText = "● NOT CONNECTED";
+                chipStyle = _hudErrStyle;
             }
-            else if (!_liveStatus.Enabled)
+            else if (!_applied.AtwEnabled)
             {
-                badgeText = "<color=#94A3B8>● ATW Off (F7)</color>";
+                badgeText = "● ATW OFF (F7)";
+                chipStyle = _hudWarnStyle;
             }
-            else if (_liveStatus.OverlayShown && _liveStatus.PresentedFps > 1f)
+            else if (_wasWarpingBeforeOpen)
             {
-                badgeText = $"<color=#4ADE80>● Active {_liveStatus.PresentedFps:F0} Hz</color>";
+                if (_preOpenGameFps > 1f && _preOpenPresentedFps > 1f)
+                    badgeText = $"● WARPING ({_preOpenGameFps:F0} → {_preOpenPresentedFps:F0} FPS • PAUSED FOR MENU)";
+                else
+                    badgeText = "● WARPING ACTIVE (PAUSED FOR MENU)";
+                chipStyle = _hudOkStyle;
+            }
+            else if (_liveStatus.Warping || _liveStatus.OverlayShown)
+            {
+                badgeText = $"● WARPING {_liveStatus.GameFps:F0} → {_liveStatus.PresentedFps:F0} FPS";
+                chipStyle = _hudOkStyle;
             }
             else
             {
-                badgeText = "<color=#38BDF8>● Ready (Enter Cockpit)</color>";
+                badgeText = "● STANDBY (ENTER COCKPIT)";
+                chipStyle = _hudMutedStyle;
             }
-            GUILayout.Label(badgeText, style, GUILayout.Height(32f));
+
+            GUILayout.Label(badgeText, chipStyle, GUILayout.Height(30f));
         }
 
-        private void DrawPreflightBanner()
+        private void DrawSaveApplyFooter()
         {
-            bool isDx12 = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12;
-            bool isExclusiveFs = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
-            GetDlssState(out bool dlssFound, out bool dlssSrActive, out bool dlssFgOn, out string dlssSrName);
-            bool addonConnected = _liveStatus.Connected && _liveStatus.Fresh;
-            bool latewarpOk = addonConnected ? _liveStatus.LatewarpDllLoaded : _diskHasLatewarpDll;
-            bool rtssConflict = addonConnected && _liveStatus.RtssFallback;
+            bool dirty = HasUnsavedChanges;
+            GUILayout.BeginHorizontal(_footerStyle);
+            if (dirty)
+                GUILayout.Label("<color=#F2B84B><b>● Unsaved changes</b></color> — click <b>Save &amp; Apply</b> to write and activate.", _labelStyle);
+            else
+                GUILayout.Label("<color=#8FA6BA>All settings saved and active.</color>", _mutedStyle);
 
-            if (isDx12 && !isExclusiveFs && (!dlssFound || dlssSrActive) && !dlssFgOn && addonConnected && latewarpOk && !rtssConflict)
+            GUILayout.FlexibleSpace();
+
+            if (GUILayout.Button("Reset Defaults", _btnStyle, GUILayout.Width(116f), GUILayout.Height(30f)))
             {
-                string refreshStr = _liveStatus.RefreshHz > 1f ? $"{_liveStatus.RefreshHz:F0} Hz display" : $"{Screen.width}×{Screen.height}";
-                GUILayout.BeginVertical(_bannerOkStyle);
-                GUILayout.Label($"<color=#4ADE80><b>✓ Preflight Ready:</b></color> DirectX 12  •  Borderless  •  DLSS {dlssSrName}  •  Reflex 2 Active  •  {refreshStr}", _labelStyle);
-                GUILayout.EndVertical();
-                return;
-            }
-
-            GUIStyle bannerStyle = (!isDx12 || !latewarpOk || !addonConnected) ? _bannerErrStyle : _bannerWarnStyle;
-            GUILayout.BeginVertical(bannerStyle);
-            GUILayout.Label("<b>Setup Check — Action Recommended:</b>", _boldLabelStyle);
-
-            if (!isDx12)
-            {
-                GUILayout.Label($"<color=#F87171>• Wrong Graphics API ({SystemInfo.graphicsDeviceType}):</color> ATW requires DirectX 12. In Steam, choose <b>Play Nuclear Option (DirectX 12)</b> or add <b>-force-d3d12</b> to launch options.", _labelStyle);
-            }
-
-            if (isExclusiveFs)
-            {
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("<color=#FBBF24>• Exclusive Fullscreen:</color> Blocks ATW smooth presentation. Use Borderless Windowed.", _labelStyle);
-                if (GUILayout.Button("Switch to Borderless", _btnAmberStyle, GUILayout.Width(160f), GUILayout.Height(24f)))
-                {
-                    Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
-                    ShowToast("Switched to Borderless Windowed!");
-                }
-                GUILayout.EndHorizontal();
-            }
-
-            if (dlssFound && dlssFgOn)
-            {
-                GUILayout.BeginHorizontal();
-                GUILayout.Label("<color=#FBBF24>• DLSS Frame Generation is ON:</color> Disables 4-layer cockpit ATW and adds ~60 ms input lag.", _labelStyle);
-                if (GUILayout.Button("Disable DLSS FG", _btnAmberStyle, GUILayout.Width(140f), GUILayout.Height(24f)))
-                {
-                    if (TryDisableDlssFg())
-                        ShowToast("DLSS Frame Generation disabled! 4-layer ATW ready.");
-                }
-                GUILayout.EndHorizontal();
-            }
-
-            if (dlssFound && !dlssSrActive)
-            {
-                GUILayout.Label("<color=#FBBF24>• DLSS Super Resolution is Off:</color> Enable <b>DLSS Quality</b> or <b>DLAA</b> in Graphics Settings so Reflex 2 can initialize.", _labelStyle);
-            }
-
-            if (!addonConnected)
-            {
-                if (!_diskHasReshade)
-                    GUILayout.Label("<color=#F87171>• ReShade not detected:</color> Install ReShade 6.9+ (<b>with full add-on support</b>) for DirectX 12.", _labelStyle);
-                else if (!_diskHasAddon)
-                    GUILayout.Label("<color=#F87171>• reflex2warp.addon64 missing:</color> Extract reflex2warp.addon64 & reflex2warp_input.exe next to NuclearOption.exe.", _labelStyle);
-                else
-                    GUILayout.Label("<color=#FBBF24>• ReShade add-on not connected:</color> Ensure you installed ReShade <b>with full add-on support</b> (if using NOMM, set ReShade AddonPath or copy .addon64 next to NuclearOption.exe).", _labelStyle);
-            }
-
-            if (!latewarpOk)
-            {
-                GUILayout.Label("<color=#F87171>• nvngx_latewarp.dll missing:</color> Copy nvngx_latewarp.dll into BepInEx\\plugins\\NuclearOptionDLSS\\Runtime\\.", _labelStyle);
-            }
-
-            if (rtssConflict)
-            {
-                GUILayout.Label("<color=#FBBF24>• RTSS / Overlay conflict detected:</color> Disable RivaTuner (RTSS) for NuclearOption.exe for smooth independent ATW presentation.", _labelStyle);
-            }
-
-            GUILayout.EndVertical();
-        }
-
-        private void DrawEasySetupTab()
-        {
-            // --- ONE-CLICK PRESETS ---
-            GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Quick Presets  <color=#94A3B8>(one-click setup for your display & controls)</color>", _sectionStyle);
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Smooth 120 Hz\n<size=11><color=#CBD5E1>Recommended / Laptops</color></size>", _btnStyle, GUILayout.Height(46f)))
-            {
-                ApplyPreset(fpsCap: 120, baseCap: 0, fpsIndepMouse: true, glare: true, translate: true, cleanWarp: 1, "Applied Smooth 120 Hz preset");
+                StageRecommendedDefaults();
+                ShowToast("Recommended defaults staged — click Save & Apply to activate.");
             }
             GUILayout.Space(6f);
-            if (GUILayout.Button("Monitor Refresh\n<size=11><color=#CBD5E1>Max Hz (144–240 Hz)</color></size>", _btnStyle, GUILayout.Height(46f)))
+
+            bool prevEnabled = GUI.enabled;
+            GUI.enabled = dirty;
+            if (GUILayout.Button("Discard", _btnStyle, GUILayout.Width(76f), GUILayout.Height(30f)))
             {
-                ApplyPreset(fpsCap: 0, baseCap: 0, fpsIndepMouse: true, glare: true, translate: true, cleanWarp: 1, "Applied Monitor Refresh preset");
+                _draft = _applied;
+                ShowToast("Unsaved edits discarded.");
             }
             GUILayout.Space(6f);
-            if (GUILayout.Button("GPU Headroom\n<size=11><color=#CBD5E1>60 Base → 120 Hz ATW</color></size>", _btnStyle, GUILayout.Height(46f)))
+            if (GUILayout.Button("Save & Apply", dirty ? _btnGreenStyle : _btnStyle, GUILayout.Width(124f), GUILayout.Height(30f)))
             {
-                ApplyPreset(fpsCap: 120, baseCap: 60, fpsIndepMouse: true, glare: true, translate: true, cleanWarp: 1, "Applied GPU Headroom preset (60 → 120 Hz)");
+                SaveAndApplyDraft();
             }
-            GUILayout.Space(6f);
-            if (GUILayout.Button("Gamepad / HOTAS\n<size=11><color=#CBD5E1>Stick / Hat Free Look</color></size>", _btnStyle, GUILayout.Height(46f)))
-            {
-                ApplyPreset(fpsCap: 120, baseCap: 0, fpsIndepMouse: false, glare: true, translate: true, cleanWarp: 1, "Applied Gamepad / HOTAS preset");
-            }
+            GUI.enabled = prevEnabled;
             GUILayout.EndHorizontal();
-            GUILayout.EndVertical();
+        }
 
+        // ============================================================================================
+        // TAB 0: SETTINGS
+        // ============================================================================================
+
+        private void DrawSettingsTab()
+        {
+            // 1. Compact Preflight Health Check banner (with immediate one-click fixes if any issue exists)
+            DrawPreflightCard(compact: true);
             GUILayout.Space(8f);
 
-            // --- CORE SMOOTHNESS CONTROLS ---
+            // 2. Core Controls
             GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Smoothness & Performance", _sectionStyle);
-            GUILayout.Space(6f);
+            GUILayout.Label("Core ATW Settings", _sectionStyle);
 
-            // Master ATW Toggle
+            // Master ATW toggle
             GUILayout.BeginHorizontal();
             GUILayout.BeginVertical();
             GUILayout.Label("Asynchronous Timewarp (ATW)", _boldLabelStyle);
-            GUILayout.Label("Master switch for high-refresh cockpit reprojection. Also toggles anytime with <b>F7</b>.", _mutedStyle);
+            GUILayout.Label("Master switch for cockpit reprojection (also toggleable in-flight with F7).", _mutedStyle);
             GUILayout.EndVertical();
             GUILayout.FlexibleSpace();
-            bool wantOn = _r2wEnabled && _cfg.BridgeEnabled.Value;
-            if (GUILayout.Button(wantOn ? "ON" : "OFF", wantOn ? _btnGreenStyle : _btnRedStyle, GUILayout.Width(110f), GUILayout.Height(34f)))
+            if (GUILayout.Button(_draft.AtwEnabled ? "Enabled" : "Disabled", _draft.AtwEnabled ? _btnGreenStyle : _btnRedStyle, GUILayout.Width(116f), GUILayout.Height(28f)))
             {
-                bool next = !wantOn;
-                _r2wEnabled = next;
-                _cfg.BridgeEnabled.Value = next;
-                QueueIniWrite();
-                _cfg.SaveConfig?.Invoke();
-                ShowToast(next ? "ATW Enabled" : "ATW Disabled");
+                _draft.AtwEnabled = !_draft.AtwEnabled;
             }
             GUILayout.EndHorizontal();
 
             GUILayout.Space(10f);
 
-            // Target Output Smoothness (PresentFpsCap)
-            GUILayout.Label("Target ATW Output Refresh Rate", _boldLabelStyle);
-            GUILayout.Label("How fast your cockpit view refreshes. Use <b>120 Hz</b> on 240 Hz monitors/laptops for clean 1/2-refresh pacing at half GPU cost.", _mutedStyle);
-            GUILayout.Space(4f);
+            // Target Display Reprojection Rate
+            float monHz = _liveStatus.RefreshHz > 30f ? _liveStatus.RefreshHz : (float)Screen.currentResolution.refreshRateRatio.value;
+            string capLabel = _draft.PresentFpsCap <= 0 ? $"Monitor Native ({monHz:F0} Hz)" : $"{_draft.PresentFpsCap} Hz";
+            GUILayout.Label($"Target Reprojection Rate:  <color=#7CC4FA><b>{capLabel}</b></color>", _boldLabelStyle);
+            GUILayout.Label("How many warped frames per second ATW outputs. Use Monitor Native when you have GPU headroom, or 120 Hz on 240 Hz laptops/GPUs to lower overlay GPU cost.", _mutedStyle);
             GUILayout.BeginHorizontal();
-            DrawChoiceButton("Monitor Refresh", _r2wPresentFpsCap == 0, () => { _r2wPresentFpsCap = 0; QueueIniWrite(); ShowToast("ATW output set to Monitor Refresh"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("120 Hz  (Rec.)", _r2wPresentFpsCap == 120, () => { _r2wPresentFpsCap = 120; QueueIniWrite(); ShowToast("ATW output capped to 120 Hz"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("90 Hz", _r2wPresentFpsCap == 90, () => { _r2wPresentFpsCap = 90; QueueIniWrite(); ShowToast("ATW output capped to 90 Hz"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("60 Hz", _r2wPresentFpsCap == 60, () => { _r2wPresentFpsCap = 60; QueueIniWrite(); ShowToast("ATW output capped to 60 Hz"); });
+            if (GUILayout.Button($"Monitor ({monHz:F0} Hz)", _draft.PresentFpsCap == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.PresentFpsCap = 0;
+            if (GUILayout.Button("120 Hz", _draft.PresentFpsCap == 120 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.PresentFpsCap = 120;
+            if (GUILayout.Button("90 Hz", _draft.PresentFpsCap == 90 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.PresentFpsCap = 90;
+            if (GUILayout.Button("60 Hz", _draft.PresentFpsCap == 60 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.PresentFpsCap = 60;
             GUILayout.EndHorizontal();
+            GUILayout.Space(4f);
+            float rawCap = GUILayout.HorizontalSlider(_draft.PresentFpsCap, 0f, 360f, _sliderStyle, _sliderThumbStyle);
+            int snappedCap = rawCap < 30f ? 0 : Mathf.RoundToInt(rawCap / 5f) * 5;
+            if (snappedCap != _draft.PresentFpsCap) _draft.PresentFpsCap = snappedCap;
 
             GUILayout.Space(10f);
 
-            // Base Game FPS Cap (TargetBaseFps)
-            GUILayout.Label("Base Game FPS Cap  <color=#94A3B8>(Optional GPU Headroom)</color>", _boldLabelStyle);
-            GUILayout.Label("Leave <b>Uncapped</b> for maximum base FPS. If your GPU stays at 99% and ATW stutters, capping base FPS to 60 reserves headroom for smooth 120 Hz output.", _mutedStyle);
-            GUILayout.Space(4f);
-            int curBase = _cfg.TargetBaseFps.Value;
+            // Optional Base Game FPS Cap
+            string baseCapLabel = _draft.TargetBaseFps <= 0 ? "Uncapped (Default)" : $"{_draft.TargetBaseFps} FPS";
+            GUILayout.Label($"Base Game FPS Cap:  <color=#7CC4FA><b>{baseCapLabel}</b></color>", _boldLabelStyle);
+            GUILayout.Label("Leave Uncapped for best CPU-bound performance. If your GPU stays at 99% and ATW stutters, cap base FPS slightly below your average (e.g. 60) to reserve GPU headroom.", _mutedStyle);
             GUILayout.BeginHorizontal();
-            DrawChoiceButton("Uncapped", curBase == 0, () => { _cfg.TargetBaseFps.Value = 0; _cfg.SaveConfig?.Invoke(); ShowToast("Base game FPS uncapped"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("60 FPS", curBase == 60, () => { _cfg.TargetBaseFps.Value = 60; _cfg.SaveConfig?.Invoke(); ShowToast("Base game capped to 60 FPS"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("45 FPS", curBase == 45, () => { _cfg.TargetBaseFps.Value = 45; _cfg.SaveConfig?.Invoke(); ShowToast("Base game capped to 45 FPS"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("30 FPS", curBase == 30, () => { _cfg.TargetBaseFps.Value = 30; _cfg.SaveConfig?.Invoke(); ShowToast("Base game capped to 30 FPS"); });
+            if (GUILayout.Button("Uncapped", _draft.TargetBaseFps == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.TargetBaseFps = 0;
+            if (GUILayout.Button("90 FPS", _draft.TargetBaseFps == 90 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.TargetBaseFps = 90;
+            if (GUILayout.Button("72 FPS", _draft.TargetBaseFps == 72 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.TargetBaseFps = 72;
+            if (GUILayout.Button("60 FPS", _draft.TargetBaseFps == 60 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.TargetBaseFps = 60;
+            if (GUILayout.Button("45 FPS", _draft.TargetBaseFps == 45 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.TargetBaseFps = 45;
             GUILayout.EndHorizontal();
+            GUILayout.Space(4f);
+            float rawBase = GUILayout.HorizontalSlider(_draft.TargetBaseFps, 0f, 144f, _sliderStyle, _sliderThumbStyle);
+            int snappedBase = rawBase < 25f ? 0 : Mathf.RoundToInt(rawBase / 5f) * 5;
+            if (snappedBase != _draft.TargetBaseFps) _draft.TargetBaseFps = snappedBase;
             GUILayout.EndVertical();
 
             GUILayout.Space(8f);
 
-            // --- COCKPIT LOOK & COMFORT ---
+            // 3. Controls & Cockpit Visuals
             GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Cockpit Free Look & Visual Comfort", _sectionStyle);
-            GUILayout.Space(6f);
+            GUILayout.Label("Controls & Cockpit Visuals", _sectionStyle);
 
-            GUILayout.Label("How do you look around the cockpit?", _boldLabelStyle);
-            GUILayout.Label("Mouse mode keeps Free Look angle-per-count identical at any FPS so ATW never snaps during heavy multiplayer frame drops.", _mutedStyle);
-            GUILayout.Space(4f);
-            bool mouseMode = _cfg.FpsIndependentLook.Value;
             GUILayout.BeginHorizontal();
-            DrawChoiceButton("Mouse / TrackIR  (Recommended)", mouseMode, () => { _cfg.FpsIndependentLook.Value = true; _cfg.SaveConfig?.Invoke(); ShowToast("Free Look optimized for Mouse / TrackIR"); });
-            GUILayout.Space(6f);
-            DrawChoiceButton("Gamepad Stick / HOTAS Hat", !mouseMode, () => { _cfg.FpsIndependentLook.Value = false; _cfg.SaveConfig?.Invoke(); ShowToast("Free Look optimized for Gamepad / HOTAS Hat"); });
-            GUILayout.EndHorizontal();
-
+            GUILayout.BeginVertical();
+            GUILayout.Label("Cockpit Look Mode", _boldLabelStyle);
+            GUILayout.Label("Mouse Free Look keeps turn speed identical at any FPS (best for mouse). Switch to Gamepad / HOTAS if you mainly pan with a stick or hat switch.", _mutedStyle);
+            GUILayout.EndVertical();
             GUILayout.Space(10f);
-
-            // Sensitivity multiplier slider
-            GUILayout.BeginHorizontal();
-            GUILayout.Label($"Mouse Free-Look Sensitivity Scale:  <b>{_cfg.ViewSensScale.Value:F2}×</b>", _boldLabelStyle);
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button("Reset 1.0×", _btnStyle, GUILayout.Width(86f), GUILayout.Height(22f)))
-            {
-                _cfg.ViewSensScale.Value = 1.0f;
-                _cfg.SaveConfig?.Invoke();
-                ShowToast("Sensitivity scale reset to 1.00×");
-            }
+            if (GUILayout.Button("Mouse Free Look", _draft.FpsIndependentLook ? _btnActiveStyle : _btnStyle, GUILayout.Width(134f), GUILayout.Height(28f)))
+                _draft.FpsIndependentLook = true;
+            if (GUILayout.Button("Gamepad / HOTAS", !_draft.FpsIndependentLook ? _btnActiveStyle : _btnStyle, GUILayout.Width(134f), GUILayout.Height(28f)))
+                _draft.FpsIndependentLook = false;
             GUILayout.EndHorizontal();
-            GUILayout.Label("Auto-synced to ATW. Keep at 1.0× for vanilla feel, or lower (e.g. 0.25×) if you run very high mouse DPI.", _mutedStyle);
-            float newSens = GUILayout.HorizontalSlider(_cfg.ViewSensScale.Value, 0.15f, 2.0f, _sliderStyle, _sliderThumbStyle);
+
+            GUILayout.Space(8f);
+
+            GUILayout.Label($"Mouse Free Look Sensitivity Multiplier:  <color=#7CC4FA><b>{_draft.ViewSensScale:F2}x</b></color>  (1.00x = game default)", _boldLabelStyle);
+            GUILayout.Label("Useful for high-DPI mice so Free Look turns stay finely tuned and synced to ATW.", _mutedStyle);
+            GUILayout.BeginHorizontal();
+            float newSens = GUILayout.HorizontalSlider(_draft.ViewSensScale, 0.10f, 2.00f, _sliderStyle, _sliderThumbStyle);
             newSens = Mathf.Round(newSens * 20f) / 20f;
-            if (Math.Abs(newSens - _cfg.ViewSensScale.Value) > 0.001f)
+            if (Mathf.Abs(newSens - _draft.ViewSensScale) >= 0.005f) _draft.ViewSensScale = newSens;
+            if (GUILayout.Button("1.00x", _btnStyle, GUILayout.Width(60f), GUILayout.Height(22f))) _draft.ViewSensScale = 1.0f;
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8f);
+
+            DrawToggleRow("Reduce Canopy Sun Glare",
+                "Softens harsh specular sunlight reflections on transparent canopy glass so reflections don't shear during fast reprojection.",
+                _draft.ReduceCanopyGlare, v => _draft.ReduceCanopyGlare = v);
+            GUILayout.EndVertical();
+
+            GUILayout.Space(8f);
+
+            // 4. Reprojection Tuning (Advanced)
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.Label("Reprojection Tuning", _sectionStyle);
+
+            GUILayout.Label("Clean-Warp Mode (Anti-Smear)", _boldLabelStyle);
+            GUILayout.Label("Auto uses Latewarp's clean warp when GPU budget permits and falls back gracefully under heavy load.", _mutedStyle);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Off", _draft.CleanWarpMode == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 0;
+            if (GUILayout.Button("Auto (Recommended)", _draft.CleanWarpMode == 1 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 1;
+            if (GUILayout.Button("Prefer Always", _draft.CleanWarpMode == 2 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 2;
+            GUILayout.EndHorizontal();
+
+            GUILayout.Space(8f);
+            DrawToggleRow("6-DoF World Translation",
+                "Reprojects forward/sideways aircraft motion using depth in addition to camera rotation. Disable only if troubleshooting parallax artifacts.",
+                _draft.Translate6Dof, v => _draft.Translate6Dof = v);
+
+            GUILayout.Space(8f);
+            GUILayout.Label($"Disocclusion Edge Blur:  <color=#7CC4FA><b>{_draft.EdgeBlur:F2}</b></color>  (default 1.00)", _boldLabelStyle);
+            GUILayout.Label("Smooths newly uncovered screen borders during fast camera pans.", _mutedStyle);
+            float newBlur = Mathf.Round(GUILayout.HorizontalSlider(_draft.EdgeBlur, 0f, 2f, _sliderStyle, _sliderThumbStyle) * 20f) / 20f;
+            if (Mathf.Abs(newBlur - _draft.EdgeBlur) >= 0.005f) _draft.EdgeBlur = newBlur;
+
+            GUILayout.Space(8f);
+            GUILayout.Label($"Max Extrapolation Horizon:  <color=#7CC4FA><b>{_draft.MaxHorizonMs:F0} ms</b></color>  (default 34 ms)", _boldLabelStyle);
+            GUILayout.Label("Caps how far forward ATW extrapolates motion during heavy CPU hitches to prevent overshoot.", _mutedStyle);
+            float newHor = Mathf.Round(GUILayout.HorizontalSlider(_draft.MaxHorizonMs, 0f, 80f, _sliderStyle, _sliderThumbStyle));
+            if (Mathf.Abs(newHor - _draft.MaxHorizonMs) >= 0.5f) _draft.MaxHorizonMs = newHor;
+
+            GUILayout.Space(8f);
+            GUILayout.Label($"Motion Warp Strength:  <color=#7CC4FA><b>{_draft.MotionStrength:F2}</b></color>  (default 1.00)", _boldLabelStyle);
+            float newStr = Mathf.Round(GUILayout.HorizontalSlider(_draft.MotionStrength, 0f, 1.5f, _sliderStyle, _sliderThumbStyle) * 20f) / 20f;
+            if (Mathf.Abs(newStr - _draft.MotionStrength) >= 0.005f) _draft.MotionStrength = newStr;
+            GUILayout.EndVertical();
+
+            GUILayout.Space(8f);
+
+            // 5. Status Indicator & Menu Preferences
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.Label("On-Screen Indicator & Menu Options", _sectionStyle);
+
+            DrawToggleRow("Show Live ATW Status Indicator in Flight",
+                "Displays a compact corner badge showing in real time when ATW is actively warping frames (Base FPS → ATW FPS), in Standby, or Off.",
+                _draft.ShowStatusHud, v => _draft.ShowStatusHud = v);
+
+            if (_draft.ShowStatusHud)
             {
-                _cfg.ViewSensScale.Value = newSens;
+                GUILayout.Space(4f);
+                GUILayout.BeginHorizontal();
+                GUILayout.Label("Indicator Corner:", _labelStyle, GUILayout.Width(130f));
+                foreach (var corner in new[] { ("TopRight", "Top-Right"), ("TopLeft", "Top-Left"), ("BottomRight", "Bottom-Right"), ("BottomLeft", "Bottom-Left") })
+                {
+                    bool sel = string.Equals(_draft.StatusHudCorner, corner.Item1, StringComparison.OrdinalIgnoreCase);
+                    if (GUILayout.Button(corner.Item2, sel ? _btnActiveStyle : _btnStyle, GUILayout.Height(24f)))
+                        _draft.StatusHudCorner = corner.Item1;
+                }
+                GUILayout.EndHorizontal();
             }
 
-            GUILayout.Space(10f);
-
-            DrawToggleRow(
-                "Reduce Canopy Sun Glare",
-                "Tames harsh sunlight reflections on canopy glass so they don't shear or shimmer during 120 Hz reprojection.",
-                _cfg.ReduceCanopyGlare.Value,
-                v => { _cfg.ReduceCanopyGlare.Value = v; _cfg.SaveConfig?.Invoke(); });
+            GUILayout.Space(8f);
+            DrawToggleRow("Show Top-Center Menu Button",
+                "Shows the small 'ATW Settings' pill at the top of the Main Menu and Pause Menu (hidden while flying).",
+                _draft.ShowMenuButton, v => _draft.ShowMenuButton = v);
 
             GUILayout.Space(6f);
-
-            DrawToggleRow(
-                "6-DoF Ground & Flight Motion",
-                "Reprojects forward & sideways ground movement alongside aircraft rotation for smoother low-altitude flying.",
-                _r2wTranslate,
-                v => { _r2wTranslate = v; QueueIniWrite(); });
-
-            GUILayout.EndVertical();
-        }
-
-        private void DrawAdvancedTab()
-        {
-            // --- 4-LAYER COMPOSITOR ---
-            GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("4-Layer Cockpit Compositor  <color=#94A3B8>(NuclearOptionWarpBridge)</color>", _sectionStyle);
-            GUILayout.Space(6f);
-
-            DrawToggleRow(
-                "4-Layer Cockpit Compositor",
-                "Separates world (6-DoF), cockpit/nose HUD (3-DoF head), world markers (3-DoF), and static visor/corner UI (0-DoF).",
-                _cfg.FourLayerCompositor.Value,
-                v => { _cfg.FourLayerCompositor.Value = v; _cfg.SaveConfig?.Invoke(); });
-            GUILayout.Space(5f);
-
-            DrawToggleRow(
-                "Own-Aircraft Airframe Isolation",
-                "Draws your wings, fuselage, canopy frames, and mounted weapons in Layer 2 so they never ghost or stutter against terrain.",
-                _cfg.SeparateOwnAircraft.Value,
-                v => { _cfg.SeparateOwnAircraft.Value = v; _cfg.SaveConfig?.Invoke(); });
-            GUILayout.Space(5f);
-
-            DrawToggleRow(
-                "Split Aircraft Nose HUD (Compass & Pitch Ladder)",
-                "Keeps nose-locked HUD gauges locked to your aircraft while world-locked target boxes warp with the outside world.",
-                _cfg.SplitAircraftHud.Value,
-                v => { _cfg.SplitAircraftHud.Value = v; _cfg.SaveConfig?.Invoke(); });
-            GUILayout.Space(5f);
-
-            DrawToggleRow(
-                "Split Visor HMD Symbology (0-DoF Lock)",
-                "Pins helmet visor target designator & docked speed/altitude readouts cleanly to your visor without stutter.",
-                _cfg.SplitVisorHmd.Value,
-                v => { _cfg.SplitVisorHmd.Value = v; _cfg.SaveConfig?.Invoke(); });
-            GUILayout.Space(5f);
-
-            DrawToggleRow(
-                "Warp World-Locked Flight HUD & Target Boxes",
-                "Keeps 3D enemy markers and velocity vector smoothly aligned to the outside world at full ATW refresh rate.",
-                _cfg.WarpFlightHud.Value,
-                v => { _cfg.WarpFlightHud.Value = v; _cfg.SaveConfig?.Invoke(); });
-            GUILayout.EndVertical();
-
-            GUILayout.Space(8f);
-
-            // --- REFLEX 2 FRAME WARP TUNING ---
-            GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Frame Warp Tuning  <color=#94A3B8>(Reflex2Warp.ini — applied live)</color>", _sectionStyle);
-            GUILayout.Space(6f);
-
-            GUILayout.Label("Clean Warp (Small-Turn Optimization)", _boldLabelStyle);
-            GUILayout.Label("Uses NVIDIA's faster fixed-camera gather kernel on small turns to reduce edge shimmer and save presenter GPU time.", _mutedStyle);
-            GUILayout.Space(4f);
             GUILayout.BeginHorizontal();
-            DrawChoiceButton("Off", _r2wCleanWarp == 0, () => { _r2wCleanWarp = 0; QueueIniWrite(); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("Auto  (Recommended)", _r2wCleanWarp == 1, () => { _r2wCleanWarp = 1; QueueIniWrite(); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("Prefer Small Turns", _r2wCleanWarp == 2, () => { _r2wCleanWarp = 2; QueueIniWrite(); });
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(8f);
-
-            GUILayout.Label($"Free-Look Latency Reduction:  <b>{Mathf.RoundToInt(_r2wLatencyReduction * 100f)}%</b>", _boldLabelStyle);
-            GUILayout.Label("100% aims directly at latest raw mouse input (lowest latency). Lower values reduce uncovered screen-edge infill on rapid whips.", _mutedStyle);
-            float newLat = Mathf.Round(GUILayout.HorizontalSlider(_r2wLatencyReduction, 0f, 1f, _sliderStyle, _sliderThumbStyle) * 20f) / 20f;
-            if (Math.Abs(newLat - _r2wLatencyReduction) > 0.001f) { _r2wLatencyReduction = newLat; QueueIniWrite(); }
-
-            GUILayout.Space(8f);
-
-            GUILayout.Label($"Screen-Edge Softening (Edge Blur):  <b>{_r2wEdgeBlur:F1}</b>", _boldLabelStyle);
-            GUILayout.Label("Softly mirrors and blends newly exposed screen borders during fast Free Look turns (0 = off, 1.0 = default).", _mutedStyle);
-            float newBlur = Mathf.Round(GUILayout.HorizontalSlider(_r2wEdgeBlur, 0f, 2f, _sliderStyle, _sliderThumbStyle) * 10f) / 10f;
-            if (Math.Abs(newBlur - _r2wEdgeBlur) > 0.001f) { _r2wEdgeBlur = newBlur; QueueIniWrite(); }
-
-            GUILayout.Space(8f);
-
-            GUILayout.Label("Presenter Frames Queued Ahead", _boldLabelStyle);
-            GUILayout.Label("1 gives the lowest latency. Try 2 if heavy GPU load causes presenter pacing hitches.", _mutedStyle);
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            DrawChoiceButton("1  (Lowest Lag)", _r2wQueuedFrames == 1, () => { _r2wQueuedFrames = 1; QueueIniWrite(); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("2  (Balanced)", _r2wQueuedFrames == 2, () => { _r2wQueuedFrames = 2; QueueIniWrite(); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("3  (Max Buffer)", _r2wQueuedFrames == 3, () => { _r2wQueuedFrames = 3; QueueIniWrite(); });
-            GUILayout.EndHorizontal();
-
-            GUILayout.EndVertical();
-
-            GUILayout.Space(8f);
-
-            // --- INTERFACE & RESET ---
-            GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Menu Access & Reset", _sectionStyle);
-            GUILayout.Space(6f);
-
-            DrawToggleRow(
-                "Show 'ATW Settings' Button in Pause & Main Menus",
-                "Displays a compact pill at top-center while in menus (always hidden while flying in the cockpit).",
-                _cfg.ShowMenuButton.Value,
-                v => { _cfg.ShowMenuButton.Value = v; _cfg.SaveConfig?.Invoke(); });
-
-            GUILayout.Space(8f);
-
-            GUILayout.Label("ATW Menu Hotkey", _boldLabelStyle);
-            string curHk = (_cfg.MenuHotkey.Value ?? "F9").Trim().ToUpperInvariant();
-            GUILayout.BeginHorizontal();
-            DrawChoiceButton("F9  (Default)", curHk == "F9", () => { _cfg.MenuHotkey.Value = "F9"; _cfg.SaveConfig?.Invoke(); ShowToast("Menu hotkey set to F9"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("Insert", curHk == "INSERT", () => { _cfg.MenuHotkey.Value = "Insert"; _cfg.SaveConfig?.Invoke(); ShowToast("Menu hotkey set to Insert"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("End", curHk == "END", () => { _cfg.MenuHotkey.Value = "End"; _cfg.SaveConfig?.Invoke(); ShowToast("Menu hotkey set to End"); });
-            GUILayout.Space(5f);
-            DrawChoiceButton("F8", curHk == "F8", () => { _cfg.MenuHotkey.Value = "F8"; _cfg.SaveConfig?.Invoke(); ShowToast("Menu hotkey set to F8"); });
-            GUILayout.EndHorizontal();
-
-            GUILayout.Space(12f);
-
-            GUILayout.BeginHorizontal();
-            GUILayout.FlexibleSpace();
-            if (GUILayout.Button("Reset All Settings to Recommended Defaults", _btnRedStyle, GUILayout.Width(310f), GUILayout.Height(32f)))
+            GUILayout.Label("Menu Hotkey:", _boldLabelStyle, GUILayout.Width(120f));
+            foreach (string hk in new[] { "F9", "F8", "Insert", "End", "None" })
             {
-                ResetToDefaults();
+                bool sel = string.Equals(_draft.MenuHotkey, hk, StringComparison.OrdinalIgnoreCase);
+                if (GUILayout.Button(hk, sel ? _btnActiveStyle : _btnStyle, GUILayout.Width(72f), GUILayout.Height(26f)))
+                    _draft.MenuHotkey = hk;
             }
-            GUILayout.FlexibleSpace();
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();
         }
 
-        private void DrawStatusHelpTab()
+        // ============================================================================================
+        // TAB 1: LIVE STATUS & LOGS
+        // ============================================================================================
+
+        private void DrawStatusAndLogsTab()
         {
-            // --- LIVE TELEMETRY ---
+            // 1. Clear Active Warping Status Banner
+            DrawActiveStatusExplainCard();
+            GUILayout.Space(8f);
+
+            // 2. Live Performance Readout
             GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Live ATW Telemetry", _sectionStyle);
-            GUILayout.Space(6f);
+            GUILayout.Label("Live Performance Telemetry", _sectionStyle);
 
             if (_liveStatus.Connected && _liveStatus.Fresh)
             {
-                DrawMetricRow("Status", string.IsNullOrEmpty(_liveStatus.StateText) ? "Ready" : _liveStatus.StateText);
-                DrawMetricRow("Base Game FPS", $"{_liveStatus.GameFps:F1} FPS");
-                DrawMetricRow("ATW Output Rate", _liveStatus.PresentedFps > 0.5f ? $"{_liveStatus.PresentedFps:F1} Hz  (Monitor: {_liveStatus.RefreshHz:F0} Hz)" : $"Idle  (Monitor: {_liveStatus.RefreshHz:F0} Hz)");
-                DrawMetricRow("Presenter GPU Time", _liveStatus.GpuWorkMs > 0f ? $"{_liveStatus.GpuWorkMs:F2} ms work  •  {_liveStatus.GpuWaitMs:F1} ms wait (p90: {_liveStatus.GpuWaitP90Ms:F1} ms)" : "Measured in cockpit");
-                DrawMetricRow("Late Frames", $"{_liveStatus.LateShare * 100f:F1}%");
-                DrawMetricRow("HUD Mask Coverage", _liveStatus.HudCoverage >= 0f ? $"{_liveStatus.HudCoverage * 100f:F1}%" : "Waiting for cockpit");
-                DrawMetricRow("Pipeline Components",
-                    $"Reflex 2 DLL: {YesNoTag(_liveStatus.LatewarpDllLoaded)}   •   " +
-                    $"NGX Hook: {YesNoTag(_liveStatus.NgxHooked)}   •   " +
-                    $"Mouse Helper: {YesNoTag(_liveStatus.InputHelperAlive)}   •   " +
-                    $"4-Layer: {YesNoTag(_liveStatus.FourLayerActive)}");
+                float shownGameFps = (_wasWarpingBeforeOpen && _preOpenGameFps > 1f) ? _preOpenGameFps : _liveStatus.GameFps;
+                float shownOutFps = (_wasWarpingBeforeOpen && _preOpenPresentedFps > 1f) ? _preOpenPresentedFps : _liveStatus.PresentedFps;
+                string fpsNote = _wasWarpingBeforeOpen ? " (captured right before menu opened)" : "";
+
+                GUILayout.BeginHorizontal();
+                DrawMetricBox("Base Game FPS", shownGameFps > 0.5f ? $"{shownGameFps:F1}" : "--");
+                GUILayout.Space(6f);
+                DrawMetricBox("ATW Output FPS", shownOutFps > 0.5f ? $"{shownOutFps:F1}" : "--");
+                GUILayout.Space(6f);
+                DrawMetricBox("Display Refresh", _liveStatus.RefreshHz > 1f ? $"{_liveStatus.RefreshHz:F0} Hz" : $"{Screen.currentResolution.refreshRateRatio.value:F0} Hz");
+                GUILayout.Space(6f);
+                DrawMetricBox("ATW GPU Work", _liveStatus.GpuWorkMs > 0.01f ? $"{_liveStatus.GpuWorkMs:F2} ms" : "--");
+                GUILayout.EndHorizontal();
+
+                if (!string.IsNullOrEmpty(fpsNote))
+                {
+                    GUILayout.Space(3f);
+                    GUILayout.Label($"<color=#8FA6BA>Metrics above reflect live cockpit state{fpsNote}.</color>", _mutedStyle);
+                }
+
+                GUILayout.Space(8f);
+                string hudCov = _liveStatus.HudCoverage >= 0f ? $"{_liveStatus.HudCoverage * 100f:F1}%" : "N/A";
+                string cwShare = _liveStatus.CleanWarpShare >= 0f ? $"{_liveStatus.CleanWarpShare * 100f:F0}%" : "N/A";
+                GUILayout.Label(
+                    $"<b>GPU Wait:</b> {_liveStatus.GpuWaitMs:F2} ms (p90 {_liveStatus.GpuWaitP90Ms:F2} ms)   |   " +
+                    $"<b>Late Frames:</b> {_liveStatus.LateShare * 100f:F1}%   |   " +
+                    $"<b>HUD Coverage:</b> {hudCov}   |   " +
+                    $"<b>Clean-Warp:</b> {cwShare}", _labelStyle);
+
+                GUILayout.Space(6f);
+                GUILayout.Label(
+                    $"<b>Pipeline:</b>  " +
+                    $"4-Layer: {YesNoBadge(_liveStatus.FourLayerActive)}   " +
+                    $"Overlay: {YesNoBadge(_liveStatus.OverlayShown || _wasOverlayBeforeOpen)}   " +
+                    $"Latewarp DLL: {YesNoBadge(_liveStatus.LatewarpDllLoaded)}   " +
+                    $"NGX Hook: {YesNoBadge(_liveStatus.NgxHooked)}   " +
+                    $"Raw Input: {YesNoBadge(_liveStatus.InputHelperAlive)}", _labelStyle);
+
+                if (!string.IsNullOrEmpty(_liveStatus.StateText))
+                {
+                    GUILayout.Space(4f);
+                    GUILayout.Label($"<b>Compositor State:</b> <color=#B8D4EA>{_liveStatus.StateText}</color>", _mutedStyle);
+                }
             }
             else
             {
-                GUILayout.Label("<color=#FBBF24>Waiting for reflex2warp.addon64 status stream...</color>", _boldLabelStyle);
-                GUILayout.Label("If this stays disconnected on DirectX 12, verify ReShade 6.9+ (with full add-on support) is installed and reflex2warp.addon64 is in ReShade's AddonPath.", _mutedStyle);
+                GUILayout.Label("<color=#F26D6D><b>Not receiving live status from reflex2warp.addon64.</b></color>\n" +
+                    "Verify that ReShade 6.9+ (with full add-on support) is installed for DirectX 12 and that reflex2warp.addon64 is loaded.", _labelStyle);
             }
             GUILayout.EndVertical();
 
             GUILayout.Space(8f);
 
-            // --- QUICK GUIDE ---
-            GUILayout.BeginVertical(_cardStyle);
-            GUILayout.Label("Quick Guide & Hotkeys", _sectionStyle);
-            GUILayout.Space(4f);
-            string hk = HotkeyDisplayName(_cfg.MenuHotkey.Value);
-            GUILayout.Label($"• <b>{hk}</b> — Open or close this ATW Settings menu anytime (menus or mid-flight).", _labelStyle);
-            GUILayout.Label("• <b>F7</b> — Instantly toggle Asynchronous Timewarp On / Off mid-flight to compare.", _labelStyle);
-            GUILayout.Label("• <b>Cockpit-Only Activation:</b> ATW activates automatically when you enter an aircraft cockpit and pauses cleanly in menus, maps, hangars, and external cameras.", _labelStyle);
-            GUILayout.Label("• <b>DLSS Setting:</b> Keep DLSS Super Resolution on <b>Quality</b> or <b>DLAA</b> and DLSS Frame Generation <b>Off</b>.", _labelStyle);
-            GUILayout.Space(6f);
-            GUILayout.Label($"<color=#94A3B8>Active INI: {(_resolvedIniPath ?? "not found")}</color>", _mutedStyle);
+            // 3. Detailed Preflight Health Check
+            DrawPreflightCard(compact: false);
+
             GUILayout.Space(8f);
 
+            // 4. Unified Logs Folder Card
+            string logsDir = GetUnifiedLogsDir();
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.Label("Logs & Diagnostics (Single Folder)", _sectionStyle);
+            GUILayout.Label("Clicking the button below collects all ATW logs and configs (<b>BepInEx LogOutput.log</b>, <b>ReShade.log</b>, <b>Reflex2Warp.ini</b>, <b>WarpBridge.cfg</b>, and a fresh <b>ATW_Diagnostic_Summary.txt</b>) into one folder and opens it in File Explorer.", _mutedStyle);
+            GUILayout.Space(4f);
+            GUILayout.Label($"<b>Logs Folder:</b> <color=#9CC2E5>{logsDir}</color>", _mutedStyle);
+            GUILayout.Label($"<b>Active INI:</b> <color=#9CC2E5>{(_resolvedIniPath ?? "(not found)")}</color>", _mutedStyle);
+            GUILayout.Space(6f);
+
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Copy Diagnostic Report to Clipboard", _btnActiveStyle, GUILayout.Height(32f)))
+            if (GUILayout.Button("Open Logs Folder (ATW_Logs)", _btnActiveStyle, GUILayout.Width(230f), GUILayout.Height(32f)))
             {
-                GUIUtility.systemCopyBuffer = BuildDiagnosticReport();
-                ShowToast("Diagnostic report copied to clipboard!");
+                CollectAndOpenLogsFolder();
+            }
+            GUILayout.Space(8f);
+            if (GUILayout.Button("Re-run Health Check", _btnStyle, GUILayout.Width(160f), GUILayout.Height(32f)))
+            {
+                RefreshDiskChecks();
+                _nextPollTime = 0f;
+                ShowToast("Health check refreshed.");
             }
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();
+
+            GUILayout.Space(8f);
+
+            // 5. Quick Reference
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.Label("Quick Reference", _sectionStyle);
+            GUILayout.Label(
+                "• <b>When ATW activates:</b> Automatically inside any live aircraft cockpit (including Q-4D Hammerhead). Hands control back to the game in menus, hangars, map view, and external cameras.\n" +
+                "• <b>Hotkeys:</b>  <b>F9</b> = ATW Settings  |  <b>F7</b> = Toggle ATW On/Off  |  <b>F10</b> = Dump 1-frame render trace to ReShade.log.\n" +
+                "• <b>Presenter Rate (120 Hz vs Native):</b> On CPU-bound setups with GPU headroom, native refresh keeps GPU clocks boosted and recycles frames faster; on GPU-bound setups, 120 Hz cuts overlay GPU cost in half.\n" +
+                "• <b>If ATW pauses or stutters:</b> Disable RTSS / MSI Afterburner for NuclearOption.exe, ensure Borderless Windowed mode, and keep DLSS Frame Generation OFF.",
+                _labelStyle);
+            GUILayout.EndVertical();
         }
 
-        private void DrawChoiceButton(string text, bool selected, Action onClick)
+        private void DrawActiveStatusExplainCard()
         {
-            if (GUILayout.Button(text, selected ? _btnActiveStyle : _btnStyle, GUILayout.Height(30f)))
+            if (!_liveStatus.Connected || !_liveStatus.Fresh)
             {
-                onClick?.Invoke();
+                GUILayout.BeginVertical(_bannerErrStyle);
+                GUILayout.Label("<b>ATW Status: NOT CONNECTED</b>", _boldLabelStyle);
+                GUILayout.Label("NuclearOptionWarpBridge is loaded, but reflex2warp.addon64 is not reporting live status. Check the Preflight Health Check below.", _labelStyle);
+                GUILayout.EndVertical();
+            }
+            else if (!_applied.AtwEnabled)
+            {
+                GUILayout.BeginVertical(_bannerWarnStyle);
+                GUILayout.Label("<b>ATW Status: DISABLED (Toggled Off)</b>", _boldLabelStyle);
+                GUILayout.Label("Press <b>F7</b> or enable Asynchronous Timewarp on the Settings tab and click <b>Save &amp; Apply</b>.", _labelStyle);
+                GUILayout.EndVertical();
+            }
+            else if (_wasWarpingBeforeOpen)
+            {
+                string rateInfo = (_preOpenGameFps > 1f && _preOpenPresentedFps > 1f)
+                    ? $" — was actively warping <b>{_preOpenGameFps:F0} → {_preOpenPresentedFps:F0} FPS</b>"
+                    : " — was actively warping frames";
+                string modeInfo = _wasOverlayBeforeOpen ? "DirectComposition High-Hz Overlay" : "In-Band Reprojection";
+                GUILayout.BeginVertical(_bannerOkStyle);
+                GUILayout.Label($"<b>ATW Status: ACTIVE{rateInfo}</b>", _boldLabelStyle);
+                GUILayout.Label($"Mode: <b>{modeInfo}</b>. The ATW overlay temporarily pauses while this settings window is open so you can interact with it, and automatically resumes warping as soon as you close this menu.", _labelStyle);
+                GUILayout.EndVertical();
+            }
+            else if (_wasInCockpitBeforeOpen)
+            {
+                GUILayout.BeginVertical(_bannerWarnStyle);
+                GUILayout.Label("<b>ATW Status: IN COCKPIT — NOT WARPING</b>", _boldLabelStyle);
+                GUILayout.Label($"ATW was connected in the cockpit but not actively warping frames ({(_liveStatus.StateText ?? "check Preflight Health Check below")}).", _labelStyle);
+                GUILayout.EndVertical();
+            }
+            else
+            {
+                GUILayout.BeginVertical(_bannerOkStyle);
+                GUILayout.Label("<b>ATW Status: READY / STANDBY</b>", _boldLabelStyle);
+                GUILayout.Label("All systems connected. Enter any aircraft cockpit and ATW will automatically start warping frames (watch the corner live indicator turn green).", _labelStyle);
+                GUILayout.EndVertical();
             }
         }
 
-        private void DrawToggleRow(string title, string description, bool value, Action<bool> onChanged)
+        // ============================================================================================
+        // PREFLIGHT HEALTH CHECK
+        // ============================================================================================
+
+        private struct HealthItem
+        {
+            public int Severity; // 0 = OK, 1 = Warning, 2 = Error
+            public string Title;
+            public string Detail;
+            public string FixLabel;
+            public Action FixAction;
+        }
+
+        private List<HealthItem> EvaluateHealth()
+        {
+            var items = new List<HealthItem>(8);
+
+            // 1. DirectX 12
+            bool isDx12 = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12;
+            items.Add(new HealthItem
+            {
+                Severity = isDx12 ? 0 : 2,
+                Title = "Graphics API: DirectX 12",
+                Detail = isDx12
+                    ? "Running on DirectX 12."
+                    : $"Running on {SystemInfo.graphicsDeviceType}. Set Steam Launch Options to 'Play Nuclear Option (DirectX 12)' or add -force-d3d12."
+            });
+
+            // 2. NVIDIA RTX GPU
+            string gpu = SystemInfo.graphicsDeviceName ?? "Unknown GPU";
+            bool isNvidia = gpu.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            gpu.IndexOf("GeForce", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            gpu.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool isRtx = gpu.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
+            items.Add(new HealthItem
+            {
+                Severity = isRtx ? 0 : (isNvidia ? 1 : 2),
+                Title = $"GPU: {gpu}",
+                Detail = isRtx
+                    ? $"NVIDIA RTX detected ({SystemInfo.graphicsMemorySize} MB VRAM)."
+                    : (isNvidia ? "NVIDIA GPU detected, but Reflex 2 Frame Warp requires an RTX 20/30/40/50 series GPU."
+                                : "AMD/Intel GPU detected — NVIDIA Reflex 2 Latewarp requires an NVIDIA GeForce RTX GPU.")
+            });
+
+            // 3. Borderless Windowed
+            bool isBorderless = Screen.fullScreenMode == FullScreenMode.FullScreenWindow || Screen.fullScreenMode == FullScreenMode.Windowed;
+            items.Add(new HealthItem
+            {
+                Severity = isBorderless ? 0 : 2,
+                Title = "Display Mode: Borderless Windowed",
+                Detail = isBorderless
+                    ? $"Mode is {Screen.fullScreenMode} ({Screen.width}x{Screen.height})."
+                    : "Exclusive Fullscreen disables DirectComposition high-Hz presentation. Switch to Borderless Windowed.",
+                FixLabel = isBorderless ? null : "Switch to Borderless",
+                FixAction = isBorderless ? (Action)null : () =>
+                {
+                    Screen.fullScreenMode = FullScreenMode.FullScreenWindow;
+                    ShowToast("Switched to Borderless Windowed mode!");
+                }
+            });
+
+            // 4. NuclearOptionDLSS & DLSS FG
+            InspectNuclearDlss(out bool dlssFound, out bool dlssActive, out bool fgOn, out string dlssQuality, out Action disableFgAction);
+            if (!dlssFound)
+            {
+                items.Add(new HealthItem
+                {
+                    Severity = 2,
+                    Title = "NuclearOptionDLSS Prerequisite",
+                    Detail = "NuclearOptionDLSS plugin not detected. Install NuclearOptionDLSS v0.6.4 (Setup.cmd → D) so NGX/DLSS initializes."
+                });
+            }
+            else if (fgOn || (_liveStatus.Connected && _liveStatus.FgOn))
+            {
+                items.Add(new HealthItem
+                {
+                    Severity = 1,
+                    Title = "DLSS Frame Generation is ON",
+                    Detail = "Turn DLSS Frame Generation OFF for ATW — ATW replaces Frame Generation with lower-latency cockpit reprojection.",
+                    FixLabel = disableFgAction != null ? "Disable DLSS FG" : null,
+                    FixAction = disableFgAction
+                });
+            }
+            else
+            {
+                items.Add(new HealthItem
+                {
+                    Severity = dlssActive ? 0 : 1,
+                    Title = "DLSS Super Resolution / NGX",
+                    Detail = dlssActive
+                        ? $"NuclearOptionDLSS active ({dlssQuality}), DLSS Frame Gen OFF."
+                        : "NuclearOptionDLSS installed, but DLSS appears OFF — enable DLSS Quality or DLAA in Graphics Settings so NGX hooks."
+                });
+            }
+
+            // 5. nvngx_latewarp.dll
+            bool hasLatewarp = (_liveStatus.Connected && _liveStatus.LatewarpDllLoaded) || _diskHasLatewarpDll;
+            items.Add(new HealthItem
+            {
+                Severity = hasLatewarp ? 0 : 2,
+                Title = "NVIDIA Latewarp Runtime (nvngx_latewarp.dll)",
+                Detail = hasLatewarp
+                    ? "nvngx_latewarp.dll detected and ready."
+                    : "Missing nvngx_latewarp.dll. Copy it into BepInEx\\plugins\\NuclearOptionDLSS\\Runtime\\nvngx_latewarp.dll."
+            });
+
+            // 6. ReShade + reflex2warp.addon64 live connection
+            bool addonConnected = _liveStatus.Connected && _liveStatus.Fresh;
+            items.Add(new HealthItem
+            {
+                Severity = addonConnected ? 0 : 2,
+                Title = "ReShade Add-on (reflex2warp.addon64)",
+                Detail = addonConnected
+                    ? (_liveStatus.RtssFallback
+                        ? "Connected, but RTSS/Afterburner forced in-band fallback. Disable RTSS for NuclearOption.exe for full high-Hz ATW."
+                        : "Connected and reporting live telemetry.")
+                    : (!_diskHasReshade
+                        ? "ReShade (dxgi.dll) not found in game folder. Install ReShade 6.9+ with full add-on support for DirectX 12."
+                        : (!_diskHasAddon
+                            ? "reflex2warp.addon64 not found. Extract the ATW release files into the game folder."
+                            : "Files are present, but reflex2warp.addon64 is not active. Make sure you installed ReShade 'with full add-on support' (not standard)."))
+            });
+
+            // 7. Raw mouse input helper
+            bool inputOk = addonConnected ? _liveStatus.InputHelperAlive : _diskHasInputHelper;
+            if (!inputOk)
+            {
+                items.Add(new HealthItem
+                {
+                    Severity = 1,
+                    Title = "Raw Mouse Input Helper (reflex2warp_input.exe)",
+                    Detail = _diskHasInputHelper
+                        ? "reflex2warp_input.exe is on disk but not running yet (check Windows Defender exclusions if Free Look feels delayed)."
+                        : "reflex2warp_input.exe is missing next to reflex2warp.addon64."
+                });
+            }
+
+            // 8. RTSS conflict warning
+            if (addonConnected && _liveStatus.RtssFallback)
+            {
+                items.Add(new HealthItem
+                {
+                    Severity = 1,
+                    Title = "Overlay Conflict Detected (RTSS / Afterburner)",
+                    Detail = "RivaTuner Statistics Server intercepted DirectComposition. Add NuclearOption.exe to RTSS with Application Detection Level = None."
+                });
+            }
+
+            return items;
+        }
+
+        private void DrawPreflightCard(bool compact)
+        {
+            var items = EvaluateHealth();
+            int errs = 0, warns = 0;
+            foreach (var it in items)
+            {
+                if (it.Severity == 2) errs++;
+                else if (it.Severity == 1) warns++;
+            }
+
+            GUIStyle boxStyle = errs > 0 ? _bannerErrStyle : (warns > 0 ? _bannerWarnStyle : _bannerOkStyle);
+            GUILayout.BeginVertical(boxStyle);
+
+            GUILayout.BeginHorizontal();
+            if (errs == 0 && warns == 0)
+                GUILayout.Label("<b>✓  Preflight Health Check: All Systems Ready</b>", _boldLabelStyle);
+            else if (errs > 0)
+                GUILayout.Label($"<b>✕  Preflight Health Check: {errs} Setup Issue(s) Need Attention</b>", _boldLabelStyle);
+            else
+                GUILayout.Label($"<b>!  Preflight Health Check: {warns} Warning(s)</b>", _boldLabelStyle);
+
+            GUILayout.FlexibleSpace();
+            if (compact && errs == 0 && warns == 0)
+            {
+                if (GUILayout.Button("View Details", _btnStyle, GUILayout.Width(96f), GUILayout.Height(22f)))
+                    _activeTab = 1;
+            }
+            GUILayout.EndHorizontal();
+
+            if (!compact || errs > 0 || warns > 0)
+            {
+                GUILayout.Space(4f);
+                foreach (var it in items)
+                {
+                    if (compact && it.Severity == 0) continue;
+                    string icon = it.Severity == 0 ? "<color=#5EE698>✓</color>" : (it.Severity == 1 ? "<color=#F2B84B>!</color>" : "<color=#F26D6D>✕</color>");
+                    GUILayout.BeginHorizontal();
+                    GUILayout.Label($"{icon}  <b>{it.Title}:</b> {it.Detail}", _labelStyle);
+                    if (!string.IsNullOrEmpty(it.FixLabel) && it.FixAction != null)
+                    {
+                        GUILayout.Space(8f);
+                        if (GUILayout.Button(it.FixLabel, _btnAmberStyle, GUILayout.Width(148f), GUILayout.Height(24f)))
+                        {
+                            try { it.FixAction(); } catch (Exception ex) { _log?.LogWarning($"ATW UI fix '{it.FixLabel}' failed: {ex.Message}"); }
+                        }
+                    }
+                    GUILayout.EndHorizontal();
+                }
+            }
+
+            GUILayout.EndVertical();
+        }
+
+        // ============================================================================================
+        // SAVE & APPLY / DEFAULTS
+        // ============================================================================================
+
+        private void StageRecommendedDefaults()
+        {
+            _draft.AtwEnabled = true;
+            _draft.PresentFpsCap = 0; // Display native refresh
+            _draft.CleanWarpMode = 1; // Auto
+            _draft.Translate6Dof = true;
+            _draft.EdgeBlur = 1.0f;
+            _draft.MaxHorizonMs = 34.0f;
+            _draft.MotionStrength = 1.0f;
+            _draft.TargetBaseFps = 0; // Uncapped
+            _draft.FpsIndependentLook = true;
+            _draft.ViewSensScale = 1.0f;
+            _draft.ReduceCanopyGlare = true;
+            _draft.ShowStatusHud = true;
+            _draft.StatusHudCorner = "TopRight";
+            _draft.ShowMenuButton = true;
+            _draft.MenuHotkey = "F9";
+        }
+
+        private void SaveAndApplyDraft()
+        {
+            // 1. Apply BepInEx settings & save config
+            _cfg.TargetBaseFps.Value = _draft.TargetBaseFps;
+            _cfg.FpsIndependentLook.Value = _draft.FpsIndependentLook;
+            _cfg.ViewSensScale.Value = _draft.ViewSensScale;
+            _cfg.ReduceCanopyGlare.Value = _draft.ReduceCanopyGlare;
+            _cfg.ShowStatusHud.Value = _draft.ShowStatusHud;
+            _cfg.StatusHudCorner.Value = _draft.StatusHudCorner;
+            _cfg.ShowMenuButton.Value = _draft.ShowMenuButton;
+            _cfg.MenuHotkey.Value = _draft.MenuHotkey;
+            try { _cfg.SaveConfig?.Invoke(); } catch { }
+
+            // 2. Write Reflex2Warp.ini atomically (reflex2warp.addon64 hot-reloads within ~250 ms)
+            bool iniOk = WriteIniValues(in _draft);
+
+            // 3. Commit applied snapshot
+            _applied = _draft;
+            _nextPollTime = 0f;
+
+            ShowToast(iniOk
+                ? "Settings saved and applied!"
+                : "Plugin settings saved, but Reflex2Warp.ini could not be written (check permissions).");
+        }
+
+        // ============================================================================================
+        // UNIFIED LOGS FOLDER (ATW_Logs)
+        // ============================================================================================
+
+        private string GetUnifiedLogsDir()
+        {
+            string root = !string.IsNullOrEmpty(_gameRootDir) ? _gameRootDir : Directory.GetCurrentDirectory();
+            return Path.Combine(root, "ATW_Logs");
+        }
+
+        private void CollectAndOpenLogsFolder()
+        {
+            try
+            {
+                string logsDir = GetUnifiedLogsDir();
+                Directory.CreateDirectory(logsDir);
+
+                // 1. Write fresh ATW_Diagnostic_Summary.txt
+                string summaryPath = Path.Combine(logsDir, "ATW_Diagnostic_Summary.txt");
+                File.WriteAllText(summaryPath, BuildDiagnosticReport(), Encoding.UTF8);
+
+                // 2. Gather latest copies of scattered logs/configs into ATW_Logs (FileShare.ReadWrite safe!)
+                int copied = 0;
+                string root = !string.IsNullOrEmpty(_gameRootDir) ? _gameRootDir : Directory.GetCurrentDirectory();
+                string iniDir = !string.IsNullOrEmpty(_resolvedIniPath) ? Path.GetDirectoryName(_resolvedIniPath) : root;
+
+                copied += TryCopyLogSafe(Path.Combine(root, "BepInEx", "LogOutput.log"), Path.Combine(logsDir, "BepInEx_LogOutput.log")) ? 1 : 0;
+                copied += TryCopyLogSafe(Path.Combine(root, "BepInEx", "config", "com.nuclearoption.warpbridge.cfg"), Path.Combine(logsDir, "NuclearOptionWarpBridge.cfg")) ? 1 : 0;
+
+                string reshadeLog = File.Exists(Path.Combine(root, "ReShade.log"))
+                    ? Path.Combine(root, "ReShade.log")
+                    : (!string.IsNullOrEmpty(iniDir) ? Path.Combine(iniDir, "ReShade.log") : null);
+                copied += TryCopyLogSafe(reshadeLog, Path.Combine(logsDir, "ReShade.log")) ? 1 : 0;
+
+                copied += TryCopyLogSafe(_resolvedIniPath, Path.Combine(logsDir, "Reflex2Warp.ini")) ? 1 : 0;
+
+                // Any reflex2warp*.log in game root or addon folder
+                foreach (string searchDir in new[] { root, iniDir })
+                {
+                    if (string.IsNullOrEmpty(searchDir) || !Directory.Exists(searchDir)) continue;
+                    foreach (string f in Directory.GetFiles(searchDir, "reflex2warp*.log"))
+                    {
+                        copied += TryCopyLogSafe(f, Path.Combine(logsDir, Path.GetFileName(f))) ? 1 : 0;
+                    }
+                }
+
+                // 3. Open the ATW_Logs folder in Windows Explorer
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = logsDir,
+                    UseShellExecute = true
+                });
+
+                ShowToast($"Collected {copied + 1} files in ATW_Logs and opened folder!");
+            }
+            catch (Exception ex)
+            {
+                _log?.LogWarning($"ATW UI CollectAndOpenLogsFolder failed: {ex.Message}");
+                ShowToast("Could not open ATW_Logs folder — check BepInEx LogOutput.log.");
+            }
+        }
+
+        private static bool TryCopyLogSafe(string srcPath, string dstPath)
+        {
+            if (string.IsNullOrEmpty(srcPath) || !File.Exists(srcPath)) return false;
+            try
+            {
+                using (var src = new FileStream(srcPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var dst = new FileStream(dstPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+                {
+                    src.CopyTo(dst);
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // ============================================================================================
+        // HELPERS: UI WIDGETS, DLSS REFLECTION, INI READ/WRITE, DIAGNOSTICS
+        // ============================================================================================
+
+        private void DrawToggleRow(string title, string desc, bool value, Action<bool> onChanged)
         {
             GUILayout.BeginHorizontal();
             GUILayout.BeginVertical();
             GUILayout.Label(title, _boldLabelStyle);
-            GUILayout.Label(description, _mutedStyle);
+            if (!string.IsNullOrEmpty(desc)) GUILayout.Label(desc, _mutedStyle);
             GUILayout.EndVertical();
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button(value ? "ON" : "OFF", value ? _btnGreenStyle : _btnStyle, GUILayout.Width(76f), GUILayout.Height(28f)))
-            {
-                onChanged?.Invoke(!value);
-            }
+            if (GUILayout.Button(value ? "ON" : "OFF", value ? _btnGreenStyle : _btnStyle, GUILayout.Width(76f), GUILayout.Height(26f)))
+                onChanged(!value);
             GUILayout.EndHorizontal();
         }
 
-        private void DrawMetricRow(string label, string value)
+        private void DrawMetricBox(string label, string value)
         {
-            GUILayout.BeginHorizontal();
-            GUILayout.Label(label, _mutedStyle, GUILayout.Width(170f));
-            GUILayout.Label(value, _labelStyle);
-            GUILayout.EndHorizontal();
+            GUILayout.BeginVertical(_cardStyle);
+            GUILayout.Label(label, _mutedStyle);
+            GUILayout.Label($"<size=17><b>{value}</b></size>", _labelStyle);
+            GUILayout.EndVertical();
         }
 
-        private static string YesNoTag(bool ok) => ok ? "<color=#4ADE80>OK</color>" : "<color=#F87171>NO</color>";
+        private static string YesNoBadge(bool ok) => ok ? "<color=#5EE698><b>YES</b></color>" : "<color=#F26D6D><b>NO</b></color>";
 
-        private void ApplyPreset(int fpsCap, int baseCap, bool fpsIndepMouse, bool glare, bool translate, int cleanWarp, string message)
+        private void InspectNuclearDlss(out bool found, out bool active, out bool fgOn, out string quality, out Action disableFgAction)
         {
-            _r2wEnabled = true;
-            _r2wPresentFpsCap = fpsCap;
-            _r2wTranslate = translate;
-            _r2wCleanWarp = cleanWarp;
-            _r2wEdgeBlur = 1.0f;
-            _r2wLatencyReduction = 1.0f;
-            _r2wQueuedFrames = 1;
-            QueueIniWrite(immediate: true);
+            found = false;
+            active = false;
+            fgOn = false;
+            quality = "Unknown";
+            disableFgAction = null;
 
-            _cfg.BridgeEnabled.Value = true;
-            _cfg.TargetBaseFps.Value = baseCap;
-            _cfg.FpsIndependentLook.Value = fpsIndepMouse;
-            _cfg.ReduceCanopyGlare.Value = glare;
-            _cfg.FourLayerCompositor.Value = true;
-            _cfg.SeparateOwnAircraft.Value = true;
-            _cfg.SplitAircraftHud.Value = true;
-            _cfg.SplitVisorHmd.Value = true;
-            _cfg.WarpFlightHud.Value = true;
-            _cfg.SaveConfig?.Invoke();
-            ShowToast(message);
-        }
-
-        private void ResetToDefaults()
-        {
-            _r2wEnabled = true;
-            _r2wPresentFpsCap = 0;
-            _r2wCleanWarp = 1;
-            _r2wQueuedFrames = 1;
-            _r2wTranslate = true;
-            _r2wEdgeBlur = 1.0f;
-            _r2wLatencyReduction = 1.0f;
-            _r2wMaxHorizonMs = 34.0f;
-            _r2wStrength = 1.0f;
-            QueueIniWrite(immediate: true);
-
-            _cfg.BridgeEnabled.Value = true;
-            _cfg.TargetBaseFps.Value = 0;
-            _cfg.ViewSensScale.Value = 1.0f;
-            _cfg.FpsIndependentLook.Value = true;
-            _cfg.ReduceCanopyGlare.Value = true;
-            _cfg.FourLayerCompositor.Value = true;
-            _cfg.SeparateOwnAircraft.Value = true;
-            _cfg.SplitAircraftHud.Value = true;
-            _cfg.SplitVisorHmd.Value = true;
-            _cfg.WarpFlightHud.Value = true;
-            _cfg.MenuHotkey.Value = "F9";
-            _cfg.ShowMenuButton.Value = true;
-            _cfg.SaveConfig?.Invoke();
-            ShowToast("All ATW settings reset to recommended defaults");
-        }
-
-        private void ShowToast(string msg)
-        {
-            _toastText = msg;
-            _toastUntil = Time.realtimeSinceStartup + 3.5f;
-        }
-
-        private void GetHealthSummary(out bool hasErr, out bool hasWarn, out string note)
-        {
-            bool isDx12 = SystemInfo.graphicsDeviceType == GraphicsDeviceType.Direct3D12;
-            bool isExclusiveFs = Screen.fullScreenMode == FullScreenMode.ExclusiveFullScreen;
-            GetDlssState(out bool dlssFound, out bool dlssSrActive, out bool dlssFgOn, out _);
-            bool connected = _liveStatus.Connected && _liveStatus.Fresh;
-            bool latewarpOk = connected ? _liveStatus.LatewarpDllLoaded : _diskHasLatewarpDll;
-
-            hasErr = !isDx12 || (!connected && !_diskHasAddon) || !latewarpOk;
-            hasWarn = isExclusiveFs || dlssFgOn || (dlssFound && !dlssSrActive) || !connected || (connected && _liveStatus.RtssFallback);
-            note = hasErr ? "error" : (hasWarn ? "warn" : "ok");
-        }
-
-        private void EnsureDlssReflection()
-        {
-            if (_dlssReflectInit) return;
-            _dlssReflectInit = true;
-            try
+            if (!_dlssReflectInit)
             {
-                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
-                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                _dlssReflectInit = true;
+                try
                 {
-                    Type t = asm.GetType("NuclearDLSS", false);
-                    if (t != null)
+                    foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
                     {
+                        Type t = asm.GetType("NuclearDLSS", false);
+                        if (t == null) continue;
+                        const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
                         _dlssSelfField = t.GetField("self", Any);
                         _dlssFgField = t.GetField("fg", Any);
                         _dlssMfgField = t.GetField("mfg", Any);
                         _dlssActiveQualityProp = t.GetProperty("ActiveQuality", Any);
-                        _dlssHasDlssProp = t.GetProperty("HasDlssScaling", Any);
+                        _dlssHasDlssProp = t.GetProperty("HasDLSS", Any);
                         _dlssDisabledField = t.GetField("disabled", Any);
                         break;
                     }
                 }
+                catch { }
             }
-            catch { }
-        }
 
-        private void GetDlssState(out bool found, out bool srActive, out bool fgOn, out string srName)
-        {
-            found = false;
-            srActive = false;
-            fgOn = false;
-            srName = "Unknown";
-            EnsureDlssReflection();
             if (_dlssSelfField == null) return;
             try
             {
                 object self = _dlssSelfField.GetValue(null);
                 if (self == null) return;
                 found = true;
+
                 bool disabled = _dlssDisabledField != null && (bool)_dlssDisabledField.GetValue(self);
-                if (_dlssActiveQualityProp != null)
+                object qObj = _dlssActiveQualityProp != null ? _dlssActiveQualityProp.GetValue(self, null) : null;
+                quality = qObj != null ? qObj.ToString() : "Unknown";
+                bool hasDlss = _dlssHasDlssProp == null || (bool)_dlssHasDlssProp.GetValue(self, null);
+                active = !disabled && hasDlss && !string.Equals(quality, "Off", StringComparison.OrdinalIgnoreCase);
+
+                ConfigEntry<bool> fgEntry = _dlssFgField?.GetValue(self) as ConfigEntry<bool>;
+                ConfigEntry<bool> mfgEntry = _dlssMfgField?.GetValue(self) as ConfigEntry<bool>;
+                fgOn = (fgEntry != null && fgEntry.Value) || (mfgEntry != null && mfgEntry.Value);
+
+                if (fgOn && (fgEntry != null || mfgEntry != null))
                 {
-                    object q = _dlssActiveQualityProp.GetValue(self, null);
-                    if (q != null)
+                    disableFgAction = () =>
                     {
-                        int qi = Convert.ToInt32(q);
-                        srActive = !disabled && qi != 0;
-                        srName = q.ToString();
-                    }
-                }
-                if (_dlssFgField != null)
-                {
-                    var fgEntry = _dlssFgField.GetValue(self) as ConfigEntry<bool>;
-                    if (fgEntry != null && fgEntry.Value) fgOn = true;
-                }
-                if (_dlssMfgField != null)
-                {
-                    var mfgEntry = _dlssMfgField.GetValue(self) as ConfigEntry<bool>;
-                    if (mfgEntry != null && mfgEntry.Value) fgOn = true;
+                        if (fgEntry != null) fgEntry.Value = false;
+                        if (mfgEntry != null) mfgEntry.Value = false;
+                        ShowToast("Disabled DLSS Frame Generation!");
+                    };
                 }
             }
             catch { }
         }
 
-        private bool TryDisableDlssFg()
-        {
-            EnsureDlssReflection();
-            if (_dlssSelfField == null) return false;
-            try
-            {
-                object self = _dlssSelfField.GetValue(null);
-                if (self == null) return false;
-                bool changed = false;
-                if (_dlssFgField != null && _dlssFgField.GetValue(self) is ConfigEntry<bool> fgEntry && fgEntry.Value)
-                {
-                    fgEntry.Value = false;
-                    changed = true;
-                }
-                if (_dlssMfgField != null && _dlssMfgField.GetValue(self) is ConfigEntry<bool> mfgEntry && mfgEntry.Value)
-                {
-                    mfgEntry.Value = false;
-                    changed = true;
-                }
-                return changed;
-            }
-            catch { return false; }
-        }
-
-        private static string ResolveGameRoot()
+        private string ResolveGameRoot()
         {
             try
             {
-                string dataPath = Application.dataPath;
-                if (!string.IsNullOrEmpty(dataPath))
+                string dataDir = Application.dataPath;
+                if (!string.IsNullOrEmpty(dataDir))
                 {
-                    string parent = Path.GetDirectoryName(dataPath);
-                    if (!string.IsNullOrEmpty(parent)) return parent;
+                    DirectoryInfo parent = Directory.GetParent(dataDir);
+                    if (parent != null && parent.Exists) return parent.FullName;
                 }
             }
             catch { }
-            return Environment.CurrentDirectory;
+            return Directory.GetCurrentDirectory();
         }
 
         private string FindReflex2WarpIniPath()
         {
-            string rootIni = Path.Combine(_gameRootDir, "Reflex2Warp.ini");
-            if (File.Exists(rootIni)) return rootIni;
-            string pluginIni = Path.Combine(_gameRootDir, "BepInEx", "plugins", "NuclearOptionWarpBridge", "Reflex2Warp.ini");
-            if (File.Exists(pluginIni)) return pluginIni;
-            return rootIni;
+            if (!string.IsNullOrEmpty(_liveStatus.IniPath) && File.Exists(_liveStatus.IniPath))
+                return _liveStatus.IniPath;
+            string root = _gameRootDir;
+            string[] candidates =
+            {
+                Path.Combine(root, "Reflex2Warp.ini"),
+                Path.Combine(root, "BepInEx", "plugins", "NuclearOptionWarpBridge", "Reflex2Warp.ini")
+            };
+            foreach (string c in candidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return candidates[0];
         }
 
         private void RefreshDiskChecks()
         {
             try
             {
-                string pluginDir = Path.Combine(_gameRootDir, "BepInEx", "plugins", "NuclearOptionWarpBridge");
-                _diskHasAddon = File.Exists(Path.Combine(_gameRootDir, "reflex2warp.addon64")) ||
-                                File.Exists(Path.Combine(pluginDir, "reflex2warp.addon64"));
-                _diskHasInputHelper = File.Exists(Path.Combine(_gameRootDir, "reflex2warp_input.exe")) ||
-                                      File.Exists(Path.Combine(pluginDir, "reflex2warp_input.exe"));
-                _diskHasLatewarpDll = File.Exists(Path.Combine(_gameRootDir, "BepInEx", "plugins", "NuclearOptionDLSS", "Runtime", "nvngx_latewarp.dll")) ||
-                                      File.Exists(Path.Combine(_gameRootDir, "nvngx_latewarp.dll"));
-                _diskHasReshade = File.Exists(Path.Combine(_gameRootDir, "ReShade.ini")) ||
-                                  File.Exists(Path.Combine(_gameRootDir, "dxgi.dll")) ||
-                                  File.Exists(Path.Combine(_gameRootDir, "d3d12.dll"));
+                string root = _gameRootDir;
+                string pluginDir = Path.Combine(root, "BepInEx", "plugins", "NuclearOptionWarpBridge");
+                string iniDir = !string.IsNullOrEmpty(_resolvedIniPath) ? Path.GetDirectoryName(_resolvedIniPath) : root;
+
+                _diskHasReshade = File.Exists(Path.Combine(root, "dxgi.dll")) || File.Exists(Path.Combine(root, "d3d12.dll"));
+                _diskHasAddon = File.Exists(Path.Combine(root, "reflex2warp.addon64")) ||
+                                File.Exists(Path.Combine(pluginDir, "reflex2warp.addon64")) ||
+                                (!string.IsNullOrEmpty(iniDir) && File.Exists(Path.Combine(iniDir, "reflex2warp.addon64")));
+                _diskHasInputHelper = File.Exists(Path.Combine(root, "reflex2warp_input.exe")) ||
+                                      File.Exists(Path.Combine(pluginDir, "reflex2warp_input.exe")) ||
+                                      (!string.IsNullOrEmpty(iniDir) && File.Exists(Path.Combine(iniDir, "reflex2warp_input.exe")));
+                _diskHasLatewarpDll = File.Exists(Path.Combine(root, "BepInEx", "plugins", "NuclearOptionDLSS", "Runtime", "nvngx_latewarp.dll")) ||
+                                      File.Exists(Path.Combine(root, "nvngx_latewarp.dll"));
             }
             catch { }
         }
 
-        private void LoadIniValues()
+        private void LoadAppliedFromConfigsAndIni()
         {
+            _applied = new EditableSettings
+            {
+                AtwEnabled = true,
+                PresentFpsCap = 0,
+                CleanWarpMode = 1,
+                Translate6Dof = true,
+                EdgeBlur = 1.0f,
+                MaxHorizonMs = 34.0f,
+                MotionStrength = 1.0f,
+                TargetBaseFps = _cfg.TargetBaseFps.Value,
+                FpsIndependentLook = _cfg.FpsIndependentLook.Value,
+                ViewSensScale = _cfg.ViewSensScale.Value,
+                ReduceCanopyGlare = _cfg.ReduceCanopyGlare.Value,
+                ShowStatusHud = _cfg.ShowStatusHud.Value,
+                StatusHudCorner = _cfg.StatusHudCorner.Value,
+                ShowMenuButton = _cfg.ShowMenuButton.Value,
+                MenuHotkey = _cfg.MenuHotkey.Value
+            };
+
             try
             {
-                string path = _resolvedIniPath;
-                if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
-                foreach (string rawLine in File.ReadAllLines(path))
+                _resolvedIniPath = FindReflex2WarpIniPath();
+                if (string.IsNullOrEmpty(_resolvedIniPath) || !File.Exists(_resolvedIniPath)) return;
+                string[] lines = File.ReadAllLines(_resolvedIniPath);
+                foreach (string raw in lines)
                 {
-                    string line = rawLine.Trim();
+                    string line = raw.Trim();
                     if (line.Length == 0 || line[0] == ';' || line[0] == '#' || line[0] == '[') continue;
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
                     string k = line.Substring(0, eq).Trim();
                     string v = line.Substring(eq + 1).Trim();
-                    switch (k)
-                    {
-                        case "Enabled": _r2wEnabled = ParseInt(v, 1) != 0; break;
-                        case "PresentFpsCap": _r2wPresentFpsCap = Mathf.Clamp(ParseInt(v, 0), 0, 500); break;
-                        case "CleanWarp": _r2wCleanWarp = Mathf.Clamp(ParseInt(v, 1), 0, 2); break;
-                        case "PresentQueuedFrames": _r2wQueuedFrames = Mathf.Clamp(ParseInt(v, 1), 1, 3); break;
-                        case "NoBridgeTranslate": _r2wTranslate = ParseInt(v, 1) != 0; break;
-                        case "EdgeBlur": _r2wEdgeBlur = Mathf.Clamp(ParseFloat(v, 1.0f), 0f, 2f); break;
-                        case "LatencyReduction": _r2wLatencyReduction = Mathf.Clamp01(ParseFloat(v, 1.0f)); break;
-                        case "NoBridgeMaxHorizonMs": _r2wMaxHorizonMs = Mathf.Clamp(ParseFloat(v, 34.0f), 0f, 80f); break;
-                        case "NoBridgeStrength": _r2wStrength = Mathf.Clamp(ParseFloat(v, 1.0f), 0f, 1.5f); break;
-                    }
+                    if (k.Equals("Enabled", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out int en)) _applied.AtwEnabled = en != 0;
+                    else if (k.Equals("PresentFpsCap", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out int cap)) _applied.PresentFpsCap = Mathf.Clamp(cap, 0, 500);
+                    else if (k.Equals("CleanWarp", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out int cw)) _applied.CleanWarpMode = Mathf.Clamp(cw, 0, 2);
+                    else if (k.Equals("NoBridgeTranslate", StringComparison.OrdinalIgnoreCase) && int.TryParse(v, out int tr)) _applied.Translate6Dof = tr != 0;
+                    else if (k.Equals("EdgeBlur", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float eb)) _applied.EdgeBlur = Mathf.Clamp(eb, 0f, 2f);
+                    else if (k.Equals("NoBridgeMaxHorizonMs", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float mh)) _applied.MaxHorizonMs = Mathf.Clamp(mh, 0f, 80f);
+                    else if (k.Equals("NoBridgeStrength", StringComparison.OrdinalIgnoreCase) && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out float st)) _applied.MotionStrength = Mathf.Clamp(st, 0f, 1.5f);
                 }
                 _iniLoaded = true;
             }
             catch (Exception ex)
             {
-                _log?.LogWarning($"AtwSettingsUi.LoadIniValues failed: {ex.Message}");
+                _log?.LogWarning($"ATW UI LoadAppliedFromConfigsAndIni failed: {ex.Message}");
             }
         }
 
-        private void QueueIniWrite(bool immediate = false)
-        {
-            _iniWritePending = true;
-            _iniWriteAtTime = immediate ? 0f : (Time.realtimeSinceStartup + 0.18f);
-        }
-
-        private void WriteIniValues()
+        private bool WriteIniValues(in EditableSettings s)
         {
             try
             {
-                string path = _resolvedIniPath;
-                if (string.IsNullOrEmpty(path)) path = FindReflex2WarpIniPath();
-                if (string.IsNullOrEmpty(path)) return;
+                if (string.IsNullOrEmpty(_resolvedIniPath))
+                    _resolvedIniPath = FindReflex2WarpIniPath();
+                if (string.IsNullOrEmpty(_resolvedIniPath)) return false;
 
                 var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
                 {
-                    ["Enabled"] = _r2wEnabled ? "1" : "0",
-                    ["PresentFpsCap"] = _r2wPresentFpsCap.ToString(CultureInfo.InvariantCulture),
-                    ["CleanWarp"] = _r2wCleanWarp.ToString(CultureInfo.InvariantCulture),
-                    ["PresentQueuedFrames"] = _r2wQueuedFrames.ToString(CultureInfo.InvariantCulture),
-                    ["NoBridgeTranslate"] = _r2wTranslate ? "1" : "0",
-                    ["EdgeBlur"] = _r2wEdgeBlur.ToString("0.##", CultureInfo.InvariantCulture),
-                    ["LatencyReduction"] = _r2wLatencyReduction.ToString("0.##", CultureInfo.InvariantCulture),
-                    ["NoBridgeMaxHorizonMs"] = _r2wMaxHorizonMs.ToString("0.#", CultureInfo.InvariantCulture),
-                    ["NoBridgeStrength"] = _r2wStrength.ToString("0.##", CultureInfo.InvariantCulture),
+                    ["Enabled"] = s.AtwEnabled ? "1" : "0",
+                    ["PresentFpsCap"] = s.PresentFpsCap.ToString(CultureInfo.InvariantCulture),
+                    ["LatencyReduction"] = "1",
+                    ["CleanWarp"] = s.CleanWarpMode.ToString(CultureInfo.InvariantCulture),
+                    ["NoBridgeTranslate"] = s.Translate6Dof ? "1" : "0",
+                    ["EdgeBlur"] = s.EdgeBlur.ToString("0.##", CultureInfo.InvariantCulture),
+                    ["NoBridgeMaxHorizonMs"] = s.MaxHorizonMs.ToString("0.#", CultureInfo.InvariantCulture),
+                    ["NoBridgeStrength"] = s.MotionStrength.ToString("0.##", CultureInfo.InvariantCulture),
                 };
 
                 var outLines = new List<string>(64);
-                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var written = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 bool hasHeader = false;
-                if (File.Exists(path))
+
+                if (File.Exists(_resolvedIniPath))
                 {
-                    foreach (string rawLine in File.ReadAllLines(path))
+                    foreach (string raw in File.ReadAllLines(_resolvedIniPath))
                     {
-                        string trimmed = rawLine.Trim();
-                        if (trimmed.Equals("[Reflex2Warp]", StringComparison.OrdinalIgnoreCase))
-                            hasHeader = true;
+                        string trimmed = raw.Trim();
+                        if (trimmed.Equals("[Reflex2Warp]", StringComparison.OrdinalIgnoreCase)) hasHeader = true;
                         int eq = trimmed.IndexOf('=');
-                        if (trimmed.Length > 0 && trimmed[0] != ';' && trimmed[0] != '#' && trimmed[0] != '[' && eq > 0)
+                        if (eq > 0 && trimmed[0] != ';' && trimmed[0] != '#' && trimmed[0] != '[')
                         {
-                            string key = trimmed.Substring(0, eq).Trim();
-                            if (updates.TryGetValue(key, out string newVal))
+                            string k = trimmed.Substring(0, eq).Trim();
+                            if (updates.TryGetValue(k, out string newVal))
                             {
-                                outLines.Add($"{key}={newVal}");
-                                seen.Add(key);
+                                outLines.Add($"{k}={newVal}");
+                                written.Add(k);
                                 continue;
                             }
                         }
-                        outLines.Add(rawLine);
+                        outLines.Add(raw);
                     }
                 }
-                if (!hasHeader)
-                    outLines.Insert(0, "[Reflex2Warp]");
+
+                if (!hasHeader) outLines.Insert(0, "[Reflex2Warp]");
                 foreach (var kv in updates)
                 {
-                    if (!seen.Contains(kv.Key))
+                    if (!written.Contains(kv.Key))
                         outLines.Add($"{kv.Key}={kv.Value}");
                 }
 
-                string tmp = path + ".ui.tmp";
+                string dir = Path.GetDirectoryName(_resolvedIniPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                string tmp = _resolvedIniPath + ".ui.tmp";
                 File.WriteAllLines(tmp, outLines, new UTF8Encoding(false));
-                if (File.Exists(path))
-                    File.Replace(tmp, path, null);
+                if (File.Exists(_resolvedIniPath))
+                    File.Replace(tmp, _resolvedIniPath, null);
                 else
-                    File.Move(tmp, path);
+                    File.Move(tmp, _resolvedIniPath);
+                return true;
             }
             catch (Exception ex)
             {
-                _log?.LogWarning($"AtwSettingsUi.WriteIniValues failed: {ex.Message}");
+                _log?.LogWarning($"ATW UI WriteIniValues failed ({_resolvedIniPath}): {ex.Message}");
+                return false;
             }
         }
 
         private string BuildDiagnosticReport()
         {
-            GetDlssState(out bool dlssFound, out bool dlssSrActive, out bool dlssFgOn, out string dlssSrName);
-            var sb = new StringBuilder();
-            sb.AppendLine("=== Nuclear Option ATW v0.9.7 Diagnostic ===");
-            sb.AppendLine($"GPU: {SystemInfo.graphicsDeviceName} | API: {SystemInfo.graphicsDeviceType} | Screen: {Screen.width}x{Screen.height} ({Screen.fullScreenMode})");
-            sb.AppendLine($"DLSS Mod: found={dlssFound} SR={dlssSrName} (active={dlssSrActive}) FG={dlssFgOn}");
-            sb.AppendLine($"Disk: addon={_diskHasAddon} helper={_diskHasInputHelper} latewarp={_diskHasLatewarpDll} reshade={_diskHasReshade}");
-            sb.AppendLine($"Bridge: enabled={_cfg.BridgeEnabled.Value} baseCap={_cfg.TargetBaseFps.Value} sens={_cfg.ViewSensScale.Value:F2} fpsIndep={_cfg.FpsIndependentLook.Value} 4L={_cfg.FourLayerCompositor.Value} ownAir={_cfg.SeparateOwnAircraft.Value} acHud={_cfg.SplitAircraftHud.Value} visor={_cfg.SplitVisorHmd.Value}");
-            if (_liveStatus.Connected && _liveStatus.Fresh)
+            var sb = new StringBuilder(1024);
+            sb.AppendLine("=== Nuclear Option ATW v0.9.7 Diagnostic Summary ===");
+            sb.AppendLine($"Timestamp: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            sb.AppendLine($"GPU: {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsMemorySize} MB VRAM)");
+            sb.AppendLine($"Graphics API: {SystemInfo.graphicsDeviceType}");
+            sb.AppendLine($"Display: {Screen.width}x{Screen.height} @ {Screen.currentResolution.refreshRateRatio.value:F0} Hz ({Screen.fullScreenMode})");
+            sb.AppendLine($"Active INI: {_resolvedIniPath}");
+            sb.AppendLine($"Addon Connected: {_liveStatus.Connected} (fresh={_liveStatus.Fresh}, ageMs={_liveStatus.AgeMs:F0})");
+            if (_liveStatus.Connected)
             {
-                sb.AppendLine($"Reflex2Warp: enabled={_liveStatus.Enabled} warping={_liveStatus.Warping} overlay={_liveStatus.OverlayShown} latewarpDll={_liveStatus.LatewarpDllLoaded} ngx={_liveStatus.NgxHooked} input={_liveStatus.InputHelperAlive} fg={_liveStatus.FgOn} rtss={_liveStatus.RtssFallback}");
-                sb.AppendLine($"Perf: game={_liveStatus.GameFps:F1}fps out={_liveStatus.PresentedFps:F1}Hz/{_liveStatus.RefreshHz:F0}Hz work={_liveStatus.GpuWorkMs:F2}ms wait={_liveStatus.GpuWaitMs:F1}ms(p90={_liveStatus.GpuWaitP90Ms:F1}ms) late={_liveStatus.LateShare * 100f:F1}% hud={_liveStatus.HudCoverage * 100f:F1}%");
                 sb.AppendLine($"State: {_liveStatus.StateText}");
-                sb.AppendLine($"INI: {_liveStatus.IniPath}");
+                sb.AppendLine($"Was Warping Before Menu: {_wasWarpingBeforeOpen} (preOpenGame={_preOpenGameFps:F1}, preOpenOut={_preOpenPresentedFps:F1})");
+                sb.AppendLine($"Live FPS: Game={_liveStatus.GameFps:F1}, Presented={_liveStatus.PresentedFps:F1}, MonitorHz={_liveStatus.RefreshHz:F1}");
+                sb.AppendLine($"GPU Work/Wait: work={_liveStatus.GpuWorkMs:F2}ms, wait={_liveStatus.GpuWaitMs:F2}ms (p90={_liveStatus.GpuWaitP90Ms:F2}ms), late={_liveStatus.LateShare * 100f:F1}%");
+                sb.AppendLine($"Flags: Enabled={_liveStatus.Enabled}, Warping={_liveStatus.Warping}, Overlay={_liveStatus.OverlayShown}, LatewarpDLL={_liveStatus.LatewarpDllLoaded}, NGX={_liveStatus.NgxHooked}, Input={_liveStatus.InputHelperAlive}, FG={_liveStatus.FgOn}, 4Layer={_liveStatus.FourLayerActive}, RTSSFallback={_liveStatus.RtssFallback}");
             }
-            else
+            sb.AppendLine($"Applied Settings: AtwEnabled={_applied.AtwEnabled}, PresentFpsCap={_applied.PresentFpsCap}, TargetBaseFps={_applied.TargetBaseFps}, CleanWarp={_applied.CleanWarpMode}, Translate6Dof={_applied.Translate6Dof}, EdgeBlur={_applied.EdgeBlur:F2}, MaxHorizonMs={_applied.MaxHorizonMs:F0}, MotionStrength={_applied.MotionStrength:F2}, FpsIndepLook={_applied.FpsIndependentLook}, ViewSensScale={_applied.ViewSensScale:F2}, ReduceCanopyGlare={_applied.ReduceCanopyGlare}");
+            sb.AppendLine("Preflight Checks:");
+            foreach (var it in EvaluateHealth())
             {
-                sb.AppendLine($"Reflex2Warp: NOT CONNECTED (ini candidate: {_resolvedIniPath})");
+                string tag = it.Severity == 0 ? "[OK]" : (it.Severity == 1 ? "[WARN]" : "[ERR]");
+                sb.AppendLine($"  {tag} {it.Title}: {it.Detail}");
             }
             return sb.ToString();
         }
 
-        private static int ParseInt(string s, int fallback) =>
-            int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : fallback;
-
-        private static float ParseFloat(string s, float fallback) =>
-            float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : fallback;
-
         private static int ParseHotkeyVk(string name)
         {
-            if (string.IsNullOrWhiteSpace(name)) return VkF9;
-            switch (name.Trim().ToUpperInvariant())
-            {
-                case "F8": return VkF8;
-                case "F9": return VkF9;
-                case "INSERT": case "INS": return VkInsert;
-                case "END": return VkEnd;
-                default: return VkF9;
-            }
+            if (string.IsNullOrEmpty(name) || name.Equals("None", StringComparison.OrdinalIgnoreCase)) return 0;
+            if (name.Equals("F9", StringComparison.OrdinalIgnoreCase)) return VkF9;
+            if (name.Equals("F8", StringComparison.OrdinalIgnoreCase)) return VkF8;
+            if (name.Equals("Insert", StringComparison.OrdinalIgnoreCase)) return VkInsert;
+            if (name.Equals("End", StringComparison.OrdinalIgnoreCase)) return VkEnd;
+            return VkF9;
         }
 
-        private static string HotkeyDisplayName(string name)
+        // ============================================================================================
+        // IMGUI STYLING
+        // ============================================================================================
+
+        private static Texture2D MakeTex(Color c)
         {
-            if (string.IsNullOrWhiteSpace(name)) return "F9";
-            switch (name.Trim().ToUpperInvariant())
-            {
-                case "F8": return "F8";
-                case "INSERT": case "INS": return "Insert";
-                case "END": return "End";
-                default: return "F9";
-            }
+            var t = new Texture2D(2, 2, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            var px = new[] { c, c, c, c };
+            t.SetPixels(px);
+            t.Apply();
+            return t;
         }
 
-        private static Texture2D MakeTex(Color fill, Color? border = null)
+        private static Texture2D MakeBorderedTex(Color fill, Color border)
         {
-            int size = border.HasValue ? 8 : 2;
-            var t = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            const int s = 16;
+            var t = new Texture2D(s, s, TextureFormat.RGBA32, false) { hideFlags = HideFlags.HideAndDontSave };
+            var px = new Color[s * s];
+            for (int y = 0; y < s; y++)
             {
-                hideFlags = HideFlags.HideAndDontSave,
-                wrapMode = TextureWrapMode.Clamp,
-                filterMode = FilterMode.Point
-            };
-            Color b = border ?? fill;
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
+                for (int x = 0; x < s; x++)
                 {
-                    bool isEdge = border.HasValue && (x == 0 || y == 0 || x == size - 1 || y == size - 1);
-                    t.SetPixel(x, y, isEdge ? b : fill);
+                    bool isBorder = x == 0 || y == 0 || x == s - 1 || y == s - 1;
+                    px[y * s + x] = isBorder ? border : fill;
                 }
             }
+            t.SetPixels(px);
             t.Apply();
             return t;
         }
@@ -1298,161 +1650,77 @@ namespace NuclearOptionWarpBridge
             if (_stylesInit && _texBgDark != null) return;
             _stylesInit = true;
 
-            _texBgDark = MakeTex(new Color(0.06f, 0.08f, 0.11f, 0.96f), new Color(0.22f, 0.31f, 0.44f, 0.95f));
-            _texCard = MakeTex(new Color(0.10f, 0.13f, 0.18f, 0.96f), new Color(0.18f, 0.25f, 0.35f, 0.9f));
-            _texCardBorder = MakeTex(new Color(0.16f, 0.22f, 0.30f, 1f));
-            _texBtn = MakeTex(new Color(0.15f, 0.20f, 0.27f, 1f), new Color(0.25f, 0.33f, 0.44f, 1f));
-            _texBtnHover = MakeTex(new Color(0.20f, 0.27f, 0.36f, 1f), new Color(0.35f, 0.48f, 0.65f, 1f));
-            _texBtnActive = MakeTex(new Color(0.15f, 0.39f, 0.85f, 1f), new Color(0.38f, 0.65f, 0.98f, 1f));
-            _texBtnGreen = MakeTex(new Color(0.10f, 0.50f, 0.28f, 1f), new Color(0.29f, 0.87f, 0.50f, 1f));
-            _texBtnAmber = MakeTex(new Color(0.60f, 0.38f, 0.07f, 1f), new Color(0.96f, 0.68f, 0.18f, 1f));
-            _texBtnRed = MakeTex(new Color(0.58f, 0.15f, 0.17f, 1f), new Color(0.95f, 0.35f, 0.38f, 1f));
-            _texPill = MakeTex(new Color(0.07f, 0.10f, 0.14f, 0.86f), new Color(0.24f, 0.35f, 0.50f, 0.90f));
-            _texPillHover = MakeTex(new Color(0.12f, 0.18f, 0.26f, 0.95f), new Color(0.38f, 0.65f, 0.98f, 1f));
-            _texBannerOk = MakeTex(new Color(0.07f, 0.20f, 0.14f, 0.95f), new Color(0.18f, 0.62f, 0.36f, 0.95f));
-            _texBannerWarn = MakeTex(new Color(0.24f, 0.17f, 0.06f, 0.95f), new Color(0.85f, 0.58f, 0.12f, 0.95f));
-            _texBannerErr = MakeTex(new Color(0.25f, 0.08f, 0.09f, 0.96f), new Color(0.86f, 0.26f, 0.28f, 0.95f));
-            _texSliderBg = MakeTex(new Color(0.18f, 0.24f, 0.33f, 1f));
-            _texSliderThumb = MakeTex(new Color(0.38f, 0.65f, 0.98f, 1f), new Color(0.85f, 0.93f, 1f, 1f));
+            _texBgDark = MakeBorderedTex(new Color(0.075f, 0.095f, 0.125f, 0.96f), new Color(0.24f, 0.34f, 0.45f, 0.95f));
+            _texCard = MakeBorderedTex(new Color(0.11f, 0.135f, 0.175f, 0.94f), new Color(0.20f, 0.27f, 0.36f, 0.85f));
+            _texFooter = MakeBorderedTex(new Color(0.09f, 0.115f, 0.155f, 0.98f), new Color(0.26f, 0.36f, 0.48f, 0.95f));
+            _texBtn = MakeBorderedTex(new Color(0.17f, 0.21f, 0.27f, 0.95f), new Color(0.30f, 0.38f, 0.48f, 0.9f));
+            _texBtnHover = MakeBorderedTex(new Color(0.23f, 0.29f, 0.37f, 0.98f), new Color(0.45f, 0.62f, 0.82f, 0.95f));
+            _texBtnActive = MakeBorderedTex(new Color(0.16f, 0.38f, 0.62f, 0.98f), new Color(0.45f, 0.74f, 0.98f, 1.0f));
+            _texBtnGreen = MakeBorderedTex(new Color(0.13f, 0.42f, 0.27f, 0.98f), new Color(0.36f, 0.84f, 0.56f, 1.0f));
+            _texBtnAmber = MakeBorderedTex(new Color(0.48f, 0.34f, 0.10f, 0.98f), new Color(0.95f, 0.72f, 0.28f, 1.0f));
+            _texBtnRed = MakeBorderedTex(new Color(0.46f, 0.16f, 0.18f, 0.98f), new Color(0.92f, 0.42f, 0.44f, 1.0f));
+            _texPill = MakeBorderedTex(new Color(0.08f, 0.10f, 0.14f, 0.84f), new Color(0.32f, 0.48f, 0.64f, 0.90f));
+            _texPillHover = MakeBorderedTex(new Color(0.14f, 0.20f, 0.28f, 0.95f), new Color(0.48f, 0.74f, 0.96f, 1.0f));
+            _texHudOk = MakeBorderedTex(new Color(0.06f, 0.24f, 0.15f, 0.86f), new Color(0.32f, 0.86f, 0.54f, 0.95f));
+            _texHudWarn = MakeBorderedTex(new Color(0.26f, 0.19f, 0.06f, 0.86f), new Color(0.92f, 0.70f, 0.26f, 0.95f));
+            _texHudMuted = MakeBorderedTex(new Color(0.08f, 0.10f, 0.14f, 0.78f), new Color(0.34f, 0.42f, 0.52f, 0.82f));
+            _texHudErr = MakeBorderedTex(new Color(0.28f, 0.08f, 0.09f, 0.88f), new Color(0.92f, 0.40f, 0.42f, 0.95f));
+            _texBannerOk = MakeBorderedTex(new Color(0.09f, 0.22f, 0.16f, 0.94f), new Color(0.30f, 0.74f, 0.48f, 0.90f));
+            _texBannerWarn = MakeBorderedTex(new Color(0.26f, 0.20f, 0.09f, 0.94f), new Color(0.90f, 0.68f, 0.26f, 0.92f));
+            _texBannerErr = MakeBorderedTex(new Color(0.28f, 0.11f, 0.12f, 0.94f), new Color(0.90f, 0.40f, 0.42f, 0.92f));
+            _texSliderBg = MakeTex(new Color(0.18f, 0.23f, 0.30f, 1f));
+            _texSliderThumb = MakeBorderedTex(new Color(0.45f, 0.74f, 0.98f, 1f), new Color(0.85f, 0.94f, 1f, 1f));
 
-            _winStyle = new GUIStyle(GUI.skin.box)
+            _winStyle = new GUIStyle(GUI.skin.window)
             {
                 normal = { background = _texBgDark, textColor = Color.white },
+                onNormal = { background = _texBgDark, textColor = Color.white },
                 border = new RectOffset(2, 2, 2, 2),
-                padding = new RectOffset(16, 16, 14, 14)
+                padding = new RectOffset(14, 14, 12, 12)
             };
-
             _cardStyle = new GUIStyle(GUI.skin.box)
             {
                 normal = { background = _texCard, textColor = Color.white },
                 border = new RectOffset(2, 2, 2, 2),
-                padding = new RectOffset(14, 14, 12, 12),
+                padding = new RectOffset(12, 12, 10, 10),
                 margin = new RectOffset(0, 0, 2, 2)
             };
-
-            _titleStyle = new GUIStyle(GUI.skin.label)
+            _footerStyle = new GUIStyle(GUI.skin.box)
             {
-                fontSize = 20,
-                fontStyle = FontStyle.Bold,
-                richText = true,
-                normal = { textColor = Color.white },
-                margin = new RectOffset(0, 0, 0, 0),
-                padding = new RectOffset(0, 0, 0, 0)
-            };
-
-            _subtitleStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 12,
-                richText = true,
-                normal = { textColor = new Color(0.64f, 0.72f, 0.82f, 1f) },
-                margin = new RectOffset(0, 0, 2, 0),
-                padding = new RectOffset(0, 0, 0, 0)
-            };
-
-            _sectionStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 15,
-                fontStyle = FontStyle.Bold,
-                richText = true,
-                normal = { textColor = new Color(0.92f, 0.96f, 1f, 1f) },
-                margin = new RectOffset(0, 0, 0, 2)
-            };
-
-            _labelStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                richText = true,
-                wordWrap = true,
-                normal = { textColor = new Color(0.90f, 0.93f, 0.97f, 1f) }
-            };
-
-            _boldLabelStyle = new GUIStyle(_labelStyle)
-            {
-                fontStyle = FontStyle.Bold,
-                normal = { textColor = Color.white }
-            };
-
-            _mutedStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 12,
-                richText = true,
-                wordWrap = true,
-                normal = { textColor = new Color(0.62f, 0.70f, 0.80f, 1f) }
-            };
-
-            _btnStyle = new GUIStyle(GUI.skin.button)
-            {
-                fontSize = 13,
-                fontStyle = FontStyle.Bold,
-                richText = true,
-                alignment = TextAnchor.MiddleCenter,
+                normal = { background = _texFooter, textColor = Color.white },
                 border = new RectOffset(2, 2, 2, 2),
-                padding = new RectOffset(10, 10, 5, 5),
-                normal = { background = _texBtn, textColor = new Color(0.90f, 0.94f, 0.98f, 1f) },
-                hover = { background = _texBtnHover, textColor = Color.white },
-                active = { background = _texBtnActive, textColor = Color.white }
+                padding = new RectOffset(12, 12, 8, 8),
+                margin = new RectOffset(0, 0, 0, 0)
             };
+            _titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 18, fontStyle = FontStyle.Bold, richText = true, normal = { textColor = Color.white }, margin = new RectOffset(0, 0, 0, 0) };
+            _subtitleStyle = new GUIStyle(GUI.skin.label) { fontSize = 11, richText = true, normal = { textColor = new Color(0.68f, 0.76f, 0.84f) }, margin = new RectOffset(0, 0, 0, 0) };
+            _sectionStyle = new GUIStyle(GUI.skin.label) { fontSize = 14, fontStyle = FontStyle.Bold, richText = true, normal = { textColor = new Color(0.62f, 0.84f, 1f) }, margin = new RectOffset(0, 0, 0, 6) };
+            _labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 12, wordWrap = true, richText = true, normal = { textColor = new Color(0.92f, 0.95f, 0.98f) } };
+            _boldLabelStyle = new GUIStyle(_labelStyle) { fontStyle = FontStyle.Bold };
+            _mutedStyle = new GUIStyle(_labelStyle) { fontSize = 11, normal = { textColor = new Color(0.66f, 0.74f, 0.82f) } };
 
-            _btnActiveStyle = new GUIStyle(_btnStyle)
-            {
-                normal = { background = _texBtnActive, textColor = Color.white },
-                hover = { background = _texBtnActive, textColor = Color.white }
-            };
+            _btnStyle = MakeBtnStyle(_texBtn, _texBtnHover, Color.white);
+            _btnActiveStyle = MakeBtnStyle(_texBtnActive, _texBtnActive, Color.white, FontStyle.Bold);
+            _btnGreenStyle = MakeBtnStyle(_texBtnGreen, _texBtnGreen, Color.white, FontStyle.Bold);
+            _btnAmberStyle = MakeBtnStyle(_texBtnAmber, _texBtnAmber, Color.white, FontStyle.Bold);
+            _btnRedStyle = MakeBtnStyle(_texBtnRed, _texBtnRed, Color.white, FontStyle.Bold);
 
-            _btnGreenStyle = new GUIStyle(_btnStyle)
-            {
-                normal = { background = _texBtnGreen, textColor = Color.white },
-                hover = { background = _texBtnGreen, textColor = Color.white }
-            };
+            _tabStyle = MakeBtnStyle(_texBtn, _texBtnHover, new Color(0.84f, 0.89f, 0.94f));
+            _tabStyle.fontSize = 13;
+            _tabActiveStyle = MakeBtnStyle(_texBtnActive, _texBtnActive, Color.white, FontStyle.Bold);
+            _tabActiveStyle.fontSize = 13;
 
-            _btnAmberStyle = new GUIStyle(_btnStyle)
-            {
-                fontSize = 12,
-                normal = { background = _texBtnAmber, textColor = Color.white },
-                hover = { background = _texBtnAmber, textColor = Color.white }
-            };
+            _pillStyle = MakeBtnStyle(_texPill, _texPillHover, new Color(0.93f, 0.96f, 1f), FontStyle.Bold);
+            _pillStyle.fontSize = 12;
 
-            _btnRedStyle = new GUIStyle(_btnStyle)
-            {
-                normal = { background = _texBtnRed, textColor = Color.white },
-                hover = { background = _texBtnRed, textColor = Color.white }
-            };
+            _hudOkStyle = MakeHudStyle(_texHudOk, new Color(0.82f, 1.0f, 0.88f));
+            _hudWarnStyle = MakeHudStyle(_texHudWarn, new Color(1.0f, 0.90f, 0.65f));
+            _hudMutedStyle = MakeHudStyle(_texHudMuted, new Color(0.82f, 0.87f, 0.92f));
+            _hudErrStyle = MakeHudStyle(_texHudErr, new Color(1.0f, 0.78f, 0.78f));
 
-            _tabStyle = new GUIStyle(_btnStyle) { fontSize = 13 };
-            _tabActiveStyle = new GUIStyle(_btnActiveStyle) { fontSize = 13 };
-
-            _pillStyle = new GUIStyle(_btnStyle)
-            {
-                fontSize = 12,
-                normal = { background = _texPill, textColor = new Color(0.92f, 0.96f, 1f, 1f) },
-                hover = { background = _texPillHover, textColor = Color.white },
-                padding = new RectOffset(12, 12, 4, 4)
-            };
-
-            _bannerOkStyle = new GUIStyle(_cardStyle)
-            {
-                normal = { background = _texBannerOk, textColor = Color.white },
-                padding = new RectOffset(12, 12, 8, 8)
-            };
-            _bannerWarnStyle = new GUIStyle(_cardStyle)
-            {
-                normal = { background = _texBannerWarn, textColor = Color.white },
-                padding = new RectOffset(12, 12, 8, 8)
-            };
-            _bannerErrStyle = new GUIStyle(_cardStyle)
-            {
-                normal = { background = _texBannerErr, textColor = Color.white },
-                padding = new RectOffset(12, 12, 8, 8)
-            };
-
-            _badgeStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                fontStyle = FontStyle.Bold,
-                richText = true,
-                alignment = TextAnchor.MiddleRight,
-                normal = { textColor = Color.white }
-            };
+            _bannerOkStyle = new GUIStyle(_cardStyle) { normal = { background = _texBannerOk, textColor = Color.white }, alignment = TextAnchor.MiddleCenter };
+            _bannerWarnStyle = new GUIStyle(_cardStyle) { normal = { background = _texBannerWarn, textColor = Color.white } };
+            _bannerErrStyle = new GUIStyle(_cardStyle) { normal = { background = _texBannerErr, textColor = Color.white } };
 
             _sliderStyle = new GUIStyle(GUI.skin.horizontalSlider)
             {
@@ -1460,15 +1728,70 @@ namespace NuclearOptionWarpBridge
                 fixedHeight = 8f,
                 margin = new RectOffset(4, 4, 8, 8)
             };
-
             _sliderThumbStyle = new GUIStyle(GUI.skin.horizontalSliderThumb)
             {
                 normal = { background = _texSliderThumb },
                 hover = { background = _texSliderThumb },
                 active = { background = _texSliderThumb },
-                fixedWidth = 14f,
+                fixedWidth = 16f,
                 fixedHeight = 16f
             };
+        }
+
+        private static GUIStyle MakeBtnStyle(Texture2D normalTex, Texture2D hoverTex, Color textColor, FontStyle fs = FontStyle.Normal)
+        {
+            return new GUIStyle(GUI.skin.button)
+            {
+                fontSize = 12,
+                fontStyle = fs,
+                richText = true,
+                alignment = TextAnchor.MiddleCenter,
+                border = new RectOffset(2, 2, 2, 2),
+                padding = new RectOffset(8, 8, 4, 4),
+                normal = { background = normalTex, textColor = textColor },
+                hover = { background = hoverTex, textColor = Color.white },
+                active = { background = hoverTex, textColor = Color.white }
+            };
+        }
+
+        private static GUIStyle MakeHudStyle(Texture2D bg, Color textColor)
+        {
+            return new GUIStyle(GUI.skin.box)
+            {
+                fontSize = 11,
+                fontStyle = FontStyle.Bold,
+                richText = true,
+                alignment = TextAnchor.MiddleCenter,
+                border = new RectOffset(2, 2, 2, 2),
+                padding = new RectOffset(10, 10, 3, 3),
+                normal = { background = bg, textColor = textColor }
+            };
+        }
+
+        public void Dispose()
+        {
+            _statusReader.Dispose();
+            DestroyTex(ref _texBgDark);
+            DestroyTex(ref _texCard);
+            DestroyTex(ref _texFooter);
+            DestroyTex(ref _texBtn);
+            DestroyTex(ref _texBtnHover);
+            DestroyTex(ref _texBtnActive);
+            DestroyTex(ref _texBtnGreen);
+            DestroyTex(ref _texBtnAmber);
+            DestroyTex(ref _texBtnRed);
+            DestroyTex(ref _texPill);
+            DestroyTex(ref _texPillHover);
+            DestroyTex(ref _texHudOk);
+            DestroyTex(ref _texHudWarn);
+            DestroyTex(ref _texHudMuted);
+            DestroyTex(ref _texHudErr);
+            DestroyTex(ref _texBannerOk);
+            DestroyTex(ref _texBannerWarn);
+            DestroyTex(ref _texBannerErr);
+            DestroyTex(ref _texSliderBg);
+            DestroyTex(ref _texSliderThumb);
+            _stylesInit = false;
         }
 
         private static void DestroyTex(ref Texture2D tex)
@@ -1478,32 +1801,6 @@ namespace NuclearOptionWarpBridge
                 UnityEngine.Object.Destroy(tex);
                 tex = null;
             }
-        }
-
-        public void Dispose()
-        {
-            if (_iniWritePending)
-            {
-                _iniWritePending = false;
-                WriteIniValues();
-            }
-            _statusReader.Dispose();
-            DestroyTex(ref _texBgDark);
-            DestroyTex(ref _texCard);
-            DestroyTex(ref _texCardBorder);
-            DestroyTex(ref _texBtn);
-            DestroyTex(ref _texBtnHover);
-            DestroyTex(ref _texBtnActive);
-            DestroyTex(ref _texBtnGreen);
-            DestroyTex(ref _texBtnAmber);
-            DestroyTex(ref _texBtnRed);
-            DestroyTex(ref _texPill);
-            DestroyTex(ref _texPillHover);
-            DestroyTex(ref _texBannerOk);
-            DestroyTex(ref _texBannerWarn);
-            DestroyTex(ref _texBannerErr);
-            DestroyTex(ref _texSliderBg);
-            DestroyTex(ref _texSliderThumb);
         }
     }
 }

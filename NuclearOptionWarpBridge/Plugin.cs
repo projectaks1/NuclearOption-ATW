@@ -79,6 +79,8 @@ namespace NuclearOptionWarpBridge
         private ConfigEntry<int> _targetBaseFps;
         private ConfigEntry<string> _menuHotkey;
         private ConfigEntry<bool> _showMenuButton;
+        private ConfigEntry<bool> _showStatusHud;
+        private ConfigEntry<string> _statusHudCorner;
         private ConfigEntry<bool> _firstRunHintShown;
 
         private AtwSettingsUi _settingsUi;
@@ -277,6 +279,8 @@ namespace NuclearOptionWarpBridge
             };
             _menuHotkey = Config.Bind("UI", "MenuHotkey", "F9", "Hotkey to open/close the in-game ATW Settings & Preflight Health UI (F9, F8, Insert, End, or None).");
             _showMenuButton = Config.Bind("UI", "ShowMenuButton", true, "Show an unobtrusive 'ATW Settings [F9]' pill button at the top of the Main Menu and Pause Menu (always hidden while flying).");
+            _showStatusHud = Config.Bind("UI", "ShowStatusHud", true, "Show a compact corner indicator in flight showing when ATW is actively warping frames, in Standby, or Off.");
+            _statusHudCorner = Config.Bind("UI", "StatusHudCorner", "TopRight", "Corner for the live ATW status indicator (TopRight, TopLeft, BottomRight, BottomLeft).");
             _firstRunHintShown = Config.Bind("UI", "FirstRunHintShown", false, "Set to true automatically after the first-run ATW Settings banner is dismissed or opened.");
             _settingsUi = new AtwSettingsUi(new AtwSettingsUi.BridgeBindings
             {
@@ -285,15 +289,13 @@ namespace NuclearOptionWarpBridge
                 ViewSensScale = _viewSensScale,
                 FpsIndependentLook = _fpsIndependentLook,
                 ReduceCanopyGlare = _reduceCanopyGlare,
-                FourLayerCompositor = _fourLayerCompositor,
-                SeparateOwnAircraft = _separateOwnAircraft,
-                SplitAircraftHud = _splitAircraftHud,
-                SplitVisorHmd = _splitVisorHmd,
-                WarpFlightHud = _warpFlightHud,
                 MenuHotkey = _menuHotkey,
                 ShowMenuButton = _showMenuButton,
+                ShowStatusHud = _showStatusHud,
+                StatusHudCorner = _statusHudCorner,
                 FirstRunHintShown = _firstRunHintShown,
-                SaveConfig = () => Config.Save()
+                SaveConfig = () => Config.Save(),
+                OnOpenStateChanged = open => { _settingsUiOpenStatic = open; }
             }, _log);
             _hudlessPass = new HudlessCapturePass(msg => _log.LogInfo(msg), _warpFlightHud.Value, _fourLayerEnabledStatic && _splitAircraftHudStatic) { FlipY = _hudlessFlipY.Value };
             _hudlessPassStatic = _hudlessPass;
@@ -393,6 +395,7 @@ namespace NuclearOptionWarpBridge
                 _harmony.PatchAll(typeof(LimitFrameRatePatch));
                 _harmony.PatchAll(typeof(AddRenderPassesPatch));
                 _harmony.PatchAll(typeof(CockpitInputSamplePatch));
+                _harmony.PatchAll(typeof(CursorManagerSetVisiblePatch));
                 _harmony.PatchAll(typeof(CursorManagerRefreshPatch));
                 TryPatchNuclearDlssBuildScene();
             }
@@ -697,6 +700,11 @@ namespace NuclearOptionWarpBridge
 
         private void LateUpdate()
         {
+            if (_settingsUiOpenStatic)
+            {
+                if (!Cursor.visible) Cursor.visible = true;
+                if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
+            }
             if (_writer == null || !_writer.IsOpen) return;
             if (!_enabled.Value || !IsGameplaySessionState())
             {
@@ -2884,6 +2892,16 @@ namespace NuclearOptionWarpBridge
                         }
                     }
                 }
+            }
+        }
+
+        [HarmonyPatch(typeof(CursorManager), "set_Visible")]
+        private static class CursorManagerSetVisiblePatch
+        {
+            private static void Prefix(ref bool value)
+            {
+                if (_settingsUiOpenStatic)
+                    value = true;
             }
         }
 
