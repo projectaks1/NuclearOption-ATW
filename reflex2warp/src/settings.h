@@ -2,6 +2,9 @@
 // User settings, stored in Reflex2Warp.ini next to the add-on (read from the game's ReShade.ini [Reflex2Warp]
 // when that file does not exist yet, as earlier versions saved them there).
 
+#include <cstdint>
+#include <string>
+
 namespace r2w {
 
 struct Settings {
@@ -101,6 +104,9 @@ struct Settings {
 extern Settings g_settings;
 void load_settings();
 void save_settings();
+bool reload_settings_if_changed();
+std::string settings_ini_path_utf8();
+uint32_t settings_generation();
 
 // Third-person character protection is on (it needs the game's depth; the first-person weapon mask replaces it).
 inline bool character_protection(const Settings& s) { return s.protect_character && s.use_depth && !s.weapon_mask; }

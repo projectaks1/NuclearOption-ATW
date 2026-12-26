@@ -25,6 +25,22 @@ namespace NuclearOptionWarpBridge
         public const uint FlagMouseLook = 1u << 6;
         public const uint FlagAllowOverlay = 1u << 7;
         public const uint FlagTrackIr = 1u << 8;
+
+        public const string StatusSharedMemoryName = "Local\\NuclearOptionWarpStatus_v1";
+        public const uint StatusMagic = 0x53574F4Eu; // "NOWS"
+        public const uint StatusVersion = 1u;
+        public const int ExpectedStatusSize = 512;
+
+        public const uint StatusEnabled = 1u << 0;
+        public const uint StatusWarping = 1u << 1;
+        public const uint StatusOverlayShown = 1u << 2;
+        public const uint StatusLatewarpDll = 1u << 3;
+        public const uint StatusNgxHooked = 1u << 4;
+        public const uint StatusInputAlive = 1u << 5;
+        public const uint StatusFgOn = 1u << 6;
+        public const uint StatusFourLayer = 1u << 7;
+        public const uint StatusCleanWarp = 1u << 8;
+        public const uint StatusRtssFallback = 1u << 9;
     }
 
     // Must match _WarpDev\shared\NoWarpTelemetry.h byte-for-byte (256 bytes).
@@ -92,6 +108,221 @@ namespace NuclearOptionWarpBridge
         public ulong WorldPreCockpitTexPtr;    // offset 120
         public ulong PostWorldHudTexPtr;       // offset 128
         public ulong WorldDepthTexPtr;         // offset 136
+    }
+
+    // Must match shared/NoWarpTelemetry.h NoWarpStatusV1 byte-for-byte (512 bytes).
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    internal unsafe struct NoWarpStatusV1
+    {
+        public uint Seq;                       // offset 0
+        public uint Magic;                     // offset 4
+        public uint Version;                   // offset 8
+        public uint Flags;                     // offset 12
+        public long QpcTimestamp;              // offset 16
+        public long QpcFrequency;              // offset 24
+        public float GameFps;                  // offset 32
+        public float PresentedFps;             // offset 36
+        public float RefreshHz;                // offset 40
+        public float GpuWorkMs;                // offset 44
+        public float GpuWaitMs;                // offset 48
+        public float GpuWaitP90Ms;             // offset 52
+        public float LateShare;                // offset 56
+        public float HudCoverage;              // offset 60
+        public float CleanWarpShare;           // offset 64
+        public int PresentFpsCap;              // offset 68
+        public int CleanWarpMode;              // offset 72
+        public int PresentQueuedFrames;        // offset 76
+        public int NoBridgeTranslate;          // offset 80
+        public int HudPatterns;                // offset 84
+        public uint ConfigGeneration;          // offset 88
+        public float EdgeBlur;                 // offset 92
+        public float LatencyReduction;         // offset 96
+        public float NoBridgeMaxHorizonMs;     // offset 100
+        public float NoBridgeStrength;         // offset 104
+        public uint Pad0;                      // offset 108
+        public fixed byte StateText[96];       // offset 112
+        public fixed byte IniPathUtf8[260];    // offset 208
+        public fixed byte Reserved[44];        // offset 468 -> 512 bytes
+    }
+
+    internal struct AtwLiveStatus
+    {
+        public bool Connected;
+        public bool Fresh;
+        public uint Flags;
+        public float AgeMs;
+        public float GameFps;
+        public float PresentedFps;
+        public float RefreshHz;
+        public float GpuWorkMs;
+        public float GpuWaitMs;
+        public float GpuWaitP90Ms;
+        public float LateShare;
+        public float HudCoverage;
+        public float CleanWarpShare;
+        public int PresentFpsCap;
+        public int CleanWarpMode;
+        public int PresentQueuedFrames;
+        public bool NoBridgeTranslate;
+        public bool HudPatterns;
+        public uint ConfigGeneration;
+        public float EdgeBlur;
+        public float LatencyReduction;
+        public float NoBridgeMaxHorizonMs;
+        public float NoBridgeStrength;
+        public string StateText;
+        public string IniPath;
+
+        public bool Enabled => (Flags & NoWarpConstants.StatusEnabled) != 0;
+        public bool Warping => (Flags & NoWarpConstants.StatusWarping) != 0;
+        public bool OverlayShown => (Flags & NoWarpConstants.StatusOverlayShown) != 0;
+        public bool LatewarpDllLoaded => (Flags & NoWarpConstants.StatusLatewarpDll) != 0;
+        public bool NgxHooked => (Flags & NoWarpConstants.StatusNgxHooked) != 0;
+        public bool InputHelperAlive => (Flags & NoWarpConstants.StatusInputAlive) != 0;
+        public bool FgOn => (Flags & NoWarpConstants.StatusFgOn) != 0;
+        public bool FourLayerActive => (Flags & NoWarpConstants.StatusFourLayer) != 0;
+        public bool CleanWarpActive => (Flags & NoWarpConstants.StatusCleanWarp) != 0;
+        public bool RtssFallback => (Flags & NoWarpConstants.StatusRtssFallback) != 0;
+    }
+
+    internal sealed unsafe class StatusMemoryReader : IDisposable
+    {
+        private const uint FileMapRead = 0x0004;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenFileMappingW(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr MapViewOfFile(IntPtr hFileMappingObject, uint dwDesiredAccess, uint dwFileOffsetHigh, uint dwFileOffsetLow, UIntPtr dwNumberOfBytesToMap);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool UnmapViewOfFile(IntPtr lpBaseAddress);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private IntPtr _handle = IntPtr.Zero;
+        private IntPtr _view = IntPtr.Zero;
+        private long _lastOpenAttemptQpc;
+        private long _qpcFreq;
+
+        public StatusMemoryReader()
+        {
+            SharedMemoryWriter.QueryPerformanceFrequency(out _qpcFreq);
+            if (_qpcFreq <= 0) _qpcFreq = 10000000;
+        }
+
+        private bool EnsureMapped()
+        {
+            if (_view != IntPtr.Zero) return true;
+            SharedMemoryWriter.QueryPerformanceCounter(out long now);
+            if (_lastOpenAttemptQpc != 0 && (double)(now - _lastOpenAttemptQpc) * 1000.0 / _qpcFreq < 500.0)
+                return false;
+            _lastOpenAttemptQpc = now;
+
+            IntPtr h = OpenFileMappingW(FileMapRead, false, NoWarpConstants.StatusSharedMemoryName);
+            if (h == IntPtr.Zero) return false;
+            IntPtr v = MapViewOfFile(h, FileMapRead, 0, 0, (UIntPtr)NoWarpConstants.ExpectedStatusSize);
+            if (v == IntPtr.Zero)
+            {
+                CloseHandle(h);
+                return false;
+            }
+            _handle = h;
+            _view = v;
+            return true;
+        }
+
+        private static string DecodeUtf8(byte* ptr, int maxLen)
+        {
+            int len = 0;
+            while (len < maxLen && ptr[len] != 0) len++;
+            if (len == 0) return string.Empty;
+            byte[] buf = new byte[len];
+            Marshal.Copy((IntPtr)ptr, buf, 0, len);
+            return System.Text.Encoding.UTF8.GetString(buf);
+        }
+
+        public bool TryRead(out AtwLiveStatus status)
+        {
+            status = default;
+            if (!EnsureMapped()) return false;
+
+            byte* src = (byte*)_view.ToPointer();
+            NoWarpStatusV1 tmp = default;
+            bool ok = false;
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                uint s1 = *(uint*)src;
+                Thread.MemoryBarrier();
+                if (s1 == 0 || (s1 & 1u) != 0) continue;
+
+                byte* dst = (byte*)&tmp;
+                Buffer.MemoryCopy(src, dst, NoWarpConstants.ExpectedStatusSize, NoWarpConstants.ExpectedStatusSize);
+                Thread.MemoryBarrier();
+
+                uint s2 = *(uint*)src;
+                if (s1 == s2)
+                {
+                    ok = true;
+                    break;
+                }
+            }
+
+            if (!ok || tmp.Magic != NoWarpConstants.StatusMagic || tmp.Version != NoWarpConstants.StatusVersion)
+                return false;
+
+            SharedMemoryWriter.QueryPerformanceCounter(out long now);
+            double ageMs = 0.0;
+            if (tmp.QpcTimestamp > 0 && tmp.QpcFrequency > 0)
+            {
+                if (tmp.QpcFrequency == _qpcFreq)
+                    ageMs = (double)(now - tmp.QpcTimestamp) * 1000.0 / _qpcFreq;
+                else
+                    ageMs = ((double)now / _qpcFreq - (double)tmp.QpcTimestamp / tmp.QpcFrequency) * 1000.0;
+            }
+
+            status.Connected = true;
+            status.AgeMs = (float)Math.Max(0.0, ageMs);
+            status.Fresh = ageMs <= 3000.0;
+            status.Flags = tmp.Flags;
+            status.GameFps = tmp.GameFps;
+            status.PresentedFps = tmp.PresentedFps;
+            status.RefreshHz = tmp.RefreshHz;
+            status.GpuWorkMs = tmp.GpuWorkMs;
+            status.GpuWaitMs = tmp.GpuWaitMs;
+            status.GpuWaitP90Ms = tmp.GpuWaitP90Ms;
+            status.LateShare = tmp.LateShare;
+            status.HudCoverage = tmp.HudCoverage;
+            status.CleanWarpShare = tmp.CleanWarpShare;
+            status.PresentFpsCap = tmp.PresentFpsCap;
+            status.CleanWarpMode = tmp.CleanWarpMode;
+            status.PresentQueuedFrames = tmp.PresentQueuedFrames;
+            status.NoBridgeTranslate = tmp.NoBridgeTranslate != 0;
+            status.HudPatterns = tmp.HudPatterns != 0;
+            status.ConfigGeneration = tmp.ConfigGeneration;
+            status.EdgeBlur = tmp.EdgeBlur;
+            status.LatencyReduction = tmp.LatencyReduction;
+            status.NoBridgeMaxHorizonMs = tmp.NoBridgeMaxHorizonMs;
+            status.NoBridgeStrength = tmp.NoBridgeStrength;
+            status.StateText = DecodeUtf8(tmp.StateText, 96);
+            status.IniPath = DecodeUtf8(tmp.IniPathUtf8, 260);
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (_view != IntPtr.Zero)
+            {
+                UnmapViewOfFile(_view);
+                _view = IntPtr.Zero;
+            }
+            if (_handle != IntPtr.Zero)
+            {
+                CloseHandle(_handle);
+                _handle = IntPtr.Zero;
+            }
+        }
     }
 
     internal sealed unsafe class SharedMemoryWriter : IDisposable

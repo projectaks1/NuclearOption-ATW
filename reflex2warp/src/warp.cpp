@@ -3309,6 +3309,57 @@ void publish(WarpStatus& st, uint64_t frame) {
     }
     std::lock_guard<std::mutex> lock(g_status_mutex);
     g_status = st;
+
+    // v0.9.7: Publish live status at ~4 Hz (or immediately on settings change) into Local\NuclearOptionWarpStatus_v1
+    // so NuclearOptionWarpBridge's in-game ATW Settings UI displays live health/FPS/GPU metrics without ReShade.
+    static int64_t s_last_shm_pub = 0;
+    static uint32_t s_last_gen = 0;
+    const uint32_t cur_gen = settings_generation();
+    const int64_t now_pub = qpc_now();
+    if (!s_last_shm_pub || cur_gen != s_last_gen || qpc_ms(now_pub - s_last_shm_pub) >= 250.0) {
+        s_last_shm_pub = now_pub;
+        s_last_gen = cur_gen;
+        NoWarpStatusV1 ns{};
+        ns.magic = NO_WARP_STATUS_MAGIC;
+        ns.version = NO_WARP_STATUS_VERSION;
+        uint32_t sflags = 0;
+        if (g_settings.enabled) sflags |= NO_WARP_ST_ENABLED;
+        if (st.warping) sflags |= NO_WARP_ST_WARPING;
+        if (st.overlay_shown) sflags |= NO_WARP_ST_OVERLAY_SHOWN;
+        if (st.latewarp_dll_loaded) sflags |= NO_WARP_ST_LATEWARP_DLL;
+        if (hooks::g_info.ngx_hooked.load(std::memory_order_relaxed)) sflags |= NO_WARP_ST_NGX_HOOKED;
+        if (g_input.alive()) sflags |= NO_WARP_ST_INPUT_ALIVE;
+        if (st.fg_on) sflags |= NO_WARP_ST_FG_ON;
+        if (g_settings.no_bridge_enable && no_bridge::has_recent_world_depth()) sflags |= NO_WARP_ST_FOUR_LAYER;
+        if (g_settings.clean_warp > 0 && g_route_share[0].load(std::memory_order_relaxed) > 0.01f) sflags |= NO_WARP_ST_CLEAN_WARP;
+        if (st.rtss_fallback) sflags |= NO_WARP_ST_RTSS_FALLBACK;
+        ns.flags = sflags;
+        ns.qpcTimestamp = now_pub;
+        ns.qpcFrequency = qpc_freq();
+        ns.gameFps = st.game_fps;
+        ns.presentedFps = st.presented_fps;
+        ns.refreshHz = st.refresh_hz;
+        ns.gpuWorkMs = st.gpu_work_ms;
+        ns.gpuWaitMs = st.gpu_wait_ms;
+        ns.gpuWaitP90Ms = st.gpu_wait_hi_ms;
+        ns.lateShare = st.late_share;
+        ns.hudCoverage = st.hud_coverage;
+        ns.cleanWarpShare = g_route_share[0].load(std::memory_order_relaxed);
+        ns.presentFpsCap = g_settings.present_fps_cap;
+        ns.cleanWarpMode = g_settings.clean_warp;
+        ns.presentQueuedFrames = g_settings.present_queued_frames;
+        ns.noBridgeTranslate = g_settings.no_bridge_translate ? 1 : 0;
+        ns.hudPatterns = g_settings.hud_patterns ? 1 : 0;
+        ns.configGeneration = cur_gen;
+        ns.edgeBlur = g_settings.edge_blur;
+        ns.latencyReduction = g_settings.latency_reduction;
+        ns.noBridgeMaxHorizonMs = g_settings.no_bridge_max_horizon_ms;
+        ns.noBridgeStrength = g_settings.no_bridge_strength;
+        std::snprintf(ns.stateText, sizeof(ns.stateText), "%s", st.state);
+        const std::string ini_u8 = settings_ini_path_utf8();
+        std::snprintf(ns.iniPathUtf8, sizeof(ns.iniPathUtf8), "%s", ini_u8.c_str());
+        no_bridge::publish_status(ns);
+    }
 }
 
 // Hides the overlay (own presentation) until the next captured frame.
@@ -7471,6 +7522,14 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
     hooks::poll();
     track_fg();
     dig(frame);
+    {
+        static int64_t s_last_ini_check = 0;
+        const int64_t t_chk = qpc_now();
+        if (!s_last_ini_check || qpc_ms(t_chk - s_last_ini_check) >= 250.0) {
+            s_last_ini_check = t_chk;
+            reload_settings_if_changed();
+        }
+    }
     if (frame % 120 == 0) g_latewarp_dll = GetModuleHandleW(L"nvngx_latewarp.dll") != nullptr;
     {
         const int64_t now = qpc_now();

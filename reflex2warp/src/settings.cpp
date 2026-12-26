@@ -2,6 +2,7 @@
 #include "common.h"
 #include "rs.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -12,6 +13,14 @@ Settings g_settings;
 
 namespace {
 constexpr const char* kSection = "Reflex2Warp";
+std::atomic<uint32_t> g_settings_gen{1};
+uint64_t g_last_ini_mtime = 0;
+
+uint64_t file_mtime(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return 0;
+    return (uint64_t(data.ftLastWriteTime.dwHighDateTime) << 32) | uint64_t(data.ftLastWriteTime.dwLowDateTime);
+}
 
 template <class F>
 void each(Settings& s, F&& f) {
@@ -100,6 +109,8 @@ void load_settings() {
             WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, sizeof(text), nullptr, nullptr);
             parse(text, value);
         });
+        g_last_ini_mtime = file_mtime(path);
+        g_settings_gen.fetch_add(1, std::memory_order_relaxed);
         if (moved) {
             save_settings();
             logf(Log::info, "settings: read %s, saved to %s from now on", utf8(path).c_str(), utf8(ini_path()).c_str());
@@ -111,6 +122,26 @@ void load_settings() {
         auto v = value;
         if (reshade::get_config_value(nullptr, kSection, key, v)) value = v;
     });
+    g_settings_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool reload_settings_if_changed() {
+    const std::wstring& path = ini_path();
+    const uint64_t mtime = file_mtime(path);
+    if (!mtime || mtime == g_last_ini_mtime) return false;
+    load_settings();
+    logf(Log::info, "settings: hot-reloaded Reflex2Warp.ini (enabled=%d, cap=%d, clean=%d, edgeBlur=%.2f, trans=%d)",
+         g_settings.enabled ? 1 : 0, g_settings.present_fps_cap, g_settings.clean_warp,
+         g_settings.edge_blur, g_settings.no_bridge_translate ? 1 : 0);
+    return true;
+}
+
+std::string settings_ini_path_utf8() {
+    return utf8(ini_path());
+}
+
+uint32_t settings_generation() {
+    return g_settings_gen.load(std::memory_order_relaxed);
 }
 
 void save_settings() {
@@ -130,10 +161,13 @@ void save_settings() {
     DWORD written = 0;
     const BOOL ok = WriteFile(f, text.data(), DWORD(text.size()), &written, nullptr);
     CloseHandle(f);
-    if (ok && written == text.size())
+    if (ok && written == text.size()) {
         MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    else
+        g_last_ini_mtime = file_mtime(path);
+        g_settings_gen.fetch_add(1, std::memory_order_relaxed);
+    } else {
         DeleteFileW(temp.c_str());
+    }
 }
 
 }  // namespace r2w

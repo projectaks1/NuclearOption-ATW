@@ -214,6 +214,7 @@ void note_hudless_barrier(uint64_t res, uint32_t d3d12_state);
 void invalidate_hudless(uint64_t res);
 bool hudless_resource(void*& out_res, uint32_t& out_state);
 bool has_recent_world_depth();
+void publish_status(const NoWarpStatusV1& st);
 
 Status status();
 void shutdown();

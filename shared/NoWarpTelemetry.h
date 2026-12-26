@@ -127,3 +127,58 @@ static_assert(offsetof(NoWarpFrameSlotV1, preHudTexPtr) == 112, "slot preHudTexP
 static_assert(offsetof(NoWarpFrameSlotV1, worldPreCockpitTexPtr) == 120, "slot worldPreCockpitTexPtr offset mismatch");
 static_assert(offsetof(NoWarpFrameSlotV1, postWorldHudTexPtr) == 128, "slot postWorldHudTexPtr offset mismatch");
 static_assert(offsetof(NoWarpFrameSlotV1, worldDepthTexPtr) == 136, "slot worldDepthTexPtr offset mismatch");
+
+// v0.9.7: Live Reflex2Warp -> Unity status block (512 bytes, lock-free seqlock) so NuclearOptionWarpBridge's
+// accessible in-game ATW Settings UI can show real-time health, FPS, GPU cost, and live config state without ReShade.
+#define NO_WARP_STATUS_SHM_NAME_W L"Local\\NuclearOptionWarpStatus_v1"
+#define NO_WARP_STATUS_MAGIC      0x53574F4Eu  // "NOWS"
+#define NO_WARP_STATUS_VERSION    1u
+
+#define NO_WARP_ST_ENABLED        (1u << 0)
+#define NO_WARP_ST_WARPING        (1u << 1)
+#define NO_WARP_ST_OVERLAY_SHOWN  (1u << 2)
+#define NO_WARP_ST_LATEWARP_DLL   (1u << 3)
+#define NO_WARP_ST_NGX_HOOKED     (1u << 4)
+#define NO_WARP_ST_INPUT_ALIVE    (1u << 5)
+#define NO_WARP_ST_FG_ON          (1u << 6)
+#define NO_WARP_ST_FOUR_LAYER     (1u << 7)
+#define NO_WARP_ST_CLEAN_WARP     (1u << 8)
+#define NO_WARP_ST_RTSS_FALLBACK  (1u << 9)
+
+#pragma pack(push, 1)
+struct NoWarpStatusV1 {
+    uint32_t seq;                    // 0   seqlock: odd while writing, even when stable
+    uint32_t magic;                  // 4   NO_WARP_STATUS_MAGIC
+    uint32_t version;                // 8   NO_WARP_STATUS_VERSION
+    uint32_t flags;                  // 12  NO_WARP_ST_* bitmask
+    int64_t  qpcTimestamp;           // 16
+    int64_t  qpcFrequency;           // 24
+    float    gameFps;                // 32
+    float    presentedFps;           // 36
+    float    refreshHz;              // 40
+    float    gpuWorkMs;              // 44
+    float    gpuWaitMs;              // 48
+    float    gpuWaitP90Ms;           // 52
+    float    lateShare;              // 56  0..1
+    float    hudCoverage;            // 60  0..1 (-1 if unknown)
+    float    cleanWarpShare;         // 64  0..1 (-1 if unknown)
+    int32_t  presentFpsCap;          // 68  0 = display refresh
+    int32_t  cleanWarpMode;          // 72  0 = off, 1 = auto, 2 = prefer
+    int32_t  presentQueuedFrames;    // 76  1..3
+    int32_t  noBridgeTranslate;      // 80  0/1
+    int32_t  hudPatterns;            // 84  0/1
+    uint32_t configGeneration;       // 88  incremented on load/save/reload
+    float    edgeBlur;               // 92  0..2
+    float    latencyReduction;       // 96  0..1
+    float    noBridgeMaxHorizonMs;   // 100 ms
+    float    noBridgeStrength;       // 104 0..1.5
+    uint32_t pad0;                   // 108
+    char     stateText[96];          // 112 null-terminated UTF-8 status line
+    char     iniPathUtf8[260];       // 208 null-terminated UTF-8 path to active Reflex2Warp.ini
+    uint8_t  reserved[44];           // 468 -> 512 bytes exact
+};
+#pragma pack(pop)
+
+static_assert(sizeof(NoWarpStatusV1) == 512, "NoWarpStatusV1 must be 512 bytes");
+static_assert(offsetof(NoWarpStatusV1, stateText) == 112, "status stateText offset mismatch");
+static_assert(offsetof(NoWarpStatusV1, iniPathUtf8) == 208, "status iniPathUtf8 offset mismatch");

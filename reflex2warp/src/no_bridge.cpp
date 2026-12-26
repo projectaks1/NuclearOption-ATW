@@ -24,6 +24,9 @@ int64_t g_last_open_attempt = 0;
 HANDLE g_ring_mapping = nullptr;
 const void* g_ring_view = nullptr;
 int64_t g_last_ring_open_attempt = 0;
+HANDLE g_status_mapping = nullptr;
+void* g_status_view = nullptr;
+uint32_t g_status_seq = 0;
 
 std::atomic<bool> g_connected{false};
 std::atomic<bool> g_active{false};
@@ -1144,6 +1147,34 @@ bool has_recent_world_depth() {
     return t > 0 && ms_since(t) < 250.0;
 }
 
+void publish_status(const NoWarpStatusV1& st) {
+    if (!g_status_view) {
+        std::lock_guard<std::mutex> lock(g_map_mutex);
+        if (!g_status_view) {
+            HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(NoWarpStatusV1),
+                                          NO_WARP_STATUS_SHM_NAME_W);
+            if (h) {
+                void* v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(NoWarpStatusV1));
+                if (v) {
+                    std::memset(v, 0, sizeof(NoWarpStatusV1));
+                    g_status_mapping = h;
+                    g_status_view = v;
+                } else {
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+    if (!g_status_view) return;
+    auto* dst = static_cast<uint8_t*>(g_status_view);
+    auto* seq_ptr = reinterpret_cast<volatile LONG*>(dst);
+    g_status_seq += 2;
+    if (g_status_seq == 0) g_status_seq = 2;
+    InterlockedExchange(seq_ptr, static_cast<LONG>(g_status_seq - 1));
+    std::memcpy(dst + 4, reinterpret_cast<const uint8_t*>(&st) + 4, sizeof(NoWarpStatusV1) - 4);
+    InterlockedExchange(seq_ptr, static_cast<LONG>(g_status_seq));
+}
+
 Status status() {
     // V9.4: Always poll live SHM (lock-free 256-byte seqlock read) so skip_reason() and the 120 Hz presenter
     // detect menu/camera transitions within < 1 ms instead of reading stale atomics from the last captured frame!
@@ -1212,6 +1243,14 @@ void shutdown() {
     if (g_mapping) {
         CloseHandle(g_mapping);
         g_mapping = nullptr;
+    }
+    if (g_status_view) {
+        UnmapViewOfFile(g_status_view);
+        g_status_view = nullptr;
+    }
+    if (g_status_mapping) {
+        CloseHandle(g_status_mapping);
+        g_status_mapping = nullptr;
     }
     g_connected.store(false, std::memory_order_relaxed);
     g_active.store(false, std::memory_order_relaxed);

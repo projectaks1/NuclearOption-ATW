@@ -44,6 +44,7 @@ namespace NuclearOptionWarpBridge
         private static Camera _cockpitCamStatic;
         private static Camera _hudOverlayCamStatic;
         private static volatile bool _inPlaneCockpitStatic;
+        private static volatile bool _settingsUiOpenStatic;
         private static bool _loggedEnqueueErrStatic;
         private static bool _loggedCockpitMaskErrStatic;
         private static bool _fourLayerEnabledStatic = true;
@@ -76,7 +77,11 @@ namespace NuclearOptionWarpBridge
         private ConfigEntry<bool> _hudlessFlipY;
         private ConfigEntry<float> _viewSensScale;
         private ConfigEntry<int> _targetBaseFps;
+        private ConfigEntry<string> _menuHotkey;
+        private ConfigEntry<bool> _showMenuButton;
+        private ConfigEntry<bool> _firstRunHintShown;
 
+        private AtwSettingsUi _settingsUi;
         private SharedMemoryWriter _writer;
         private Harmony _harmony;
         private HudlessCapturePass _hudlessPass;
@@ -264,7 +269,32 @@ namespace NuclearOptionWarpBridge
             };
             _targetBaseFps = Config.Bind("Performance", "TargetBaseFps", 0, "Optional base render FPS cap (e.g. 60) to reserve GPU headroom for Async ATW. 0 = uncapped.");
             _targetBaseFpsStatic = _targetBaseFps.Value;
-            _targetBaseFps.SettingChanged += (_, __) => { _targetBaseFpsStatic = _targetBaseFps.Value; ApplyFrameCap(); };
+            _targetBaseFps.SettingChanged += (_, __) =>
+            {
+                _targetBaseFpsStatic = _targetBaseFps.Value;
+                if (_targetBaseFpsStatic > 0) ApplyFrameCap();
+                else Application.targetFrameRate = -1;
+            };
+            _menuHotkey = Config.Bind("UI", "MenuHotkey", "F9", "Hotkey to open/close the in-game ATW Settings & Preflight Health UI (F9, F8, Insert, End, or None).");
+            _showMenuButton = Config.Bind("UI", "ShowMenuButton", true, "Show an unobtrusive 'ATW Settings [F9]' pill button at the top of the Main Menu and Pause Menu (always hidden while flying).");
+            _firstRunHintShown = Config.Bind("UI", "FirstRunHintShown", false, "Set to true automatically after the first-run ATW Settings banner is dismissed or opened.");
+            _settingsUi = new AtwSettingsUi(new AtwSettingsUi.BridgeBindings
+            {
+                BridgeEnabled = _enabled,
+                TargetBaseFps = _targetBaseFps,
+                ViewSensScale = _viewSensScale,
+                FpsIndependentLook = _fpsIndependentLook,
+                ReduceCanopyGlare = _reduceCanopyGlare,
+                FourLayerCompositor = _fourLayerCompositor,
+                SeparateOwnAircraft = _separateOwnAircraft,
+                SplitAircraftHud = _splitAircraftHud,
+                SplitVisorHmd = _splitVisorHmd,
+                WarpFlightHud = _warpFlightHud,
+                MenuHotkey = _menuHotkey,
+                ShowMenuButton = _showMenuButton,
+                FirstRunHintShown = _firstRunHintShown,
+                SaveConfig = () => Config.Save()
+            }, _log);
             _hudlessPass = new HudlessCapturePass(msg => _log.LogInfo(msg), _warpFlightHud.Value, _fourLayerEnabledStatic && _splitAircraftHudStatic) { FlipY = _hudlessFlipY.Value };
             _hudlessPassStatic = _hudlessPass;
             _warpFlightHud.SettingChanged += (_, __) => { _hudlessPass?.SetWarpFlightHud(_warpFlightHud.Value, _fourLayerEnabledStatic && _splitAircraftHudStatic); };
@@ -363,6 +393,7 @@ namespace NuclearOptionWarpBridge
                 _harmony.PatchAll(typeof(LimitFrameRatePatch));
                 _harmony.PatchAll(typeof(AddRenderPassesPatch));
                 _harmony.PatchAll(typeof(CockpitInputSamplePatch));
+                _harmony.PatchAll(typeof(CursorManagerRefreshPatch));
                 TryPatchNuclearDlssBuildScene();
             }
             catch (Exception ex)
@@ -521,7 +552,7 @@ namespace NuclearOptionWarpBridge
 
         private bool IsUiBlocking()
         {
-            if (Cursor.visible || !GameManager.flightControlsEnabled)
+            if (_settingsUiOpenStatic || Cursor.visible || !GameManager.flightControlsEnabled)
                 return true;
             try
             {
@@ -646,6 +677,22 @@ namespace NuclearOptionWarpBridge
             {
                 ApplyFrameCap();
             }
+
+            if (_settingsUi != null)
+            {
+                bool paused = false;
+                try { paused = _gameIsPausedGetter != null && _gameIsPausedGetter(); } catch { }
+                _settingsUi.Update(_inPlaneCockpitStatic, paused);
+                _settingsUiOpenStatic = _settingsUi.IsOpen;
+            }
+        }
+
+        private void OnGUI()
+        {
+            if (_settingsUi == null) return;
+            bool paused = false;
+            try { paused = _gameIsPausedGetter != null && _gameIsPausedGetter(); } catch { }
+            _settingsUi.OnGUI(_inPlaneCockpitStatic, paused);
         }
 
         private void LateUpdate()
@@ -676,6 +723,12 @@ namespace NuclearOptionWarpBridge
         private void OnDestroy()
         {
             _inPlaneCockpitStatic = false;
+            _settingsUiOpenStatic = false;
+            if (_settingsUi != null)
+            {
+                _settingsUi.Dispose();
+                _settingsUi = null;
+            }
             RestorePixelVignetteIfSuppressed();
             RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
@@ -2830,6 +2883,19 @@ namespace NuclearOptionWarpBridge
                             _log?.LogWarning($"HmdVisorCompositePass AddRenderPasses failed on {cam.name}: {ex.Message}");
                         }
                     }
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(CursorManager), "Refresh")]
+        private static class CursorManagerRefreshPatch
+        {
+            private static void Postfix()
+            {
+                if (_settingsUiOpenStatic)
+                {
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
                 }
             }
         }
