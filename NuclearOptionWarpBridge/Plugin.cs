@@ -539,13 +539,23 @@ namespace NuclearOptionWarpBridge
         private static FieldInfo _dlssWorldColorFrameField;
         private static FieldInfo _dlssCockpitFrameField;
         private static bool _dlssPatched;
+        private static bool _dlssChecked;
 
         private void TryPatchNuclearDlssBuildScene()
         {
-            if (_dlssPatched || _harmony == null) return;
+            if (_dlssPatched || _dlssChecked || _harmony == null) return;
+            _dlssChecked = true;
             try
             {
-                Type dlssType = AccessTools.TypeByName("NuclearDLSS");
+                Type dlssType = null;
+                foreach (Assembly asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm.GetName().Name.IndexOf("NuclearOptionDLSS", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        dlssType = asm.GetType("NuclearDLSS", false);
+                        if (dlssType != null) break;
+                    }
+                }
                 if (dlssType == null) return;
                 const BindingFlags AnyFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
                 MethodInfo buildScene = dlssType.GetMethod("BuildScene", AnyFlags);

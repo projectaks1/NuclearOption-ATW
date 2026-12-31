@@ -7,15 +7,16 @@ $ProgressPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$warpDev   = Split-Path -Parent $scriptDir
-$distRoot  = Join-Path $warpDev "dist"
+$parentDir = Split-Path -Parent $scriptDir
+$buildRoot = if (Test-Path (Join-Path $scriptDir "NuclearOptionWarpBridge\bin\Release\NuclearOptionWarpBridge.dll")) { $scriptDir } else { $parentDir }
+$distRoot  = Join-Path $buildRoot "dist"
 $pkgName   = "NuclearOption-ATW-v$Version"
 $stageDir  = Join-Path $distRoot $pkgName
 $zipPath   = Join-Path $distRoot "$pkgName-win-x64.zip"
 
-$bridgeDll = Join-Path $warpDev "NuclearOptionWarpBridge\bin\Release\NuclearOptionWarpBridge.dll"
-$nativeDll = Join-Path $warpDev "reflex2warp\bin\NoAtwNative.dll"
-$inputExe  = Join-Path $warpDev "reflex2warp\bin\reflex2warp_input.exe"
+$bridgeDll = Join-Path $buildRoot "NuclearOptionWarpBridge\bin\Release\NuclearOptionWarpBridge.dll"
+$nativeDll = Join-Path $buildRoot "reflex2warp\bin\NoAtwNative.dll"
+$inputExe  = Join-Path $buildRoot "reflex2warp\bin\reflex2warp_input.exe"
 $relDir    = Join-Path $scriptDir "release"
 
 foreach ($req in @($bridgeDll, $nativeDll, $inputExe, "$relDir\README.md", "$relDir\LICENSE", "$relDir\THIRD_PARTY_NOTICES.md")) {
