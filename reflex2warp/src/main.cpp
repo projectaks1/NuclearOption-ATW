@@ -18,9 +18,16 @@
 
 extern "C" __declspec(dllexport) const char* NAME = "Reflex2Warp";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Nuclear Option 6-DoF Cockpit Asynchronous Timewarp (v0.9.7), built on Reflex2Warp by JeanueOW. "
-    "Uses NVIDIA Reflex 2 Frame Warp + 4-layer HUD/cockpit composition to present smooth high-Hz cockpit views. "
-    "Hooks D3D12/NGX/NvAPI — do not use in games with kernel anti-cheat.";
+    "Nuclear Option 6-DoF Cockpit Asynchronous Timewarp (v0.10.1), built on Reflex2Warp by JeanueOW. "
+    "Standalone vendor-agnostic O(1) HLSL 6-DoF Layer-1 warper + 4-layer cockpit composition — "
+    "runs natively without DLSS, Streamline, NGX, or nvngx_latewarp.dll (with optional legacy Latewarp A/B).";
+
+// v0.10.0 Phase 2: Deterministic Unity render-thread frame-ID handshake (CommandBuffer.IssuePluginEventAndData).
+extern "C" __declspec(dllexport) void __stdcall NoAtwRenderEvent(int eventId, void* /*data*/) {
+    if (eventId > 0) {
+        r2w::no_bridge::note_render_event(static_cast<uint32_t>(eventId), r2w::qpc_now());
+    }
+}
 
 namespace r2w {
 
@@ -507,6 +514,14 @@ void draw_overlay(reshade::api::effect_runtime*) {
     ImGui::Indent();
 
     if (ImGui::CollapsingHeader("Frame generation and artefacts", 0)) {
+        {
+            const char* engines[] = {"Custom HLSL (v0.10.1, no Latewarp DLL)", "NVIDIA Latewarp (legacy v0.9.7)"};
+            int eng = std::clamp(s.warp_engine, 0, 1);
+            if (ImGui::Combo("Layer-1 warp engine", &eng, engines, 2, -1)) {
+                s.warp_engine = eng;
+                changed(true);
+            }
+        }
         changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
         ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
         draw_clean_warp(s);

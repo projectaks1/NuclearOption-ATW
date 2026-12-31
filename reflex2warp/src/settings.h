@@ -80,6 +80,8 @@ struct Settings {
     bool fg_support = true;
 
     // Artefacts.
+    // Layer-1 warp backend: 0 = Custom HLSL v0.10.0 (no Latewarp DLL), 1 = NVIDIA Latewarp (legacy A/B).
+    int warp_engine = 0;
     // Fix the camera at recording time for small turns with little parallax.
     // 0 off, 1 only when history covers the target, 2 also allow live or predicted views.
     int clean_warp = 1;

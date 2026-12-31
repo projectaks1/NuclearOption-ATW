@@ -3,11 +3,17 @@
 #include "frame_generation.h"
 #include "hooks.h"
 #include "input_client.h"
+#ifdef EVAL_HARNESS
+#include "eval_telemetry_hook.h"
+#include "NoAtwEvalAbi.h"
+#endif
 #include "no_bridge.h"
 #include "overlay.h"
 #include "settings.h"
 #include "shaders.h"
+#ifndef NO_ATW_STANDALONE
 #include "rs.h"
+#endif
 
 #include <d3d11.h>
 #include <d3d12.h>
@@ -56,7 +62,7 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 72;
+constexpr UINT kSlotDescriptors = 80;
 constexpr int kDepthRing = 3;             // usual number of DLSS depth copies and optional motion grids
 constexpr int kDepthEntries = kDepthRing + kSlots;  // grow only if the GPU is still using the usual slots
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
@@ -64,7 +70,7 @@ constexpr UINT kDepthSetSize = 8;
 constexpr UINT kDepthBase = kSlots * kSlotDescriptors;
 constexpr int kSets = 5;                  // captured pictures handed to the presenter (writing + newest_done + reading + reading_prev + spare)
 constexpr int kPSlots = 4;                // presenter frames in flight (up to three queued, one being recorded)
-constexpr UINT kPSlotDescriptors = 24;    // V9.3: 13 blit SRVs (0..12) + 4 env SRVs (14..17) + 4 env UAVs (18..21)
+constexpr UINT kPSlotDescriptors = 30;    // v0.10.0: 13 blit SRVs (0..12) + 4 env SRVs (14..17) + 4 env UAVs (18..21) + 5 warp SRVs (22..26) + 2 warp UAVs (27..28)
 constexpr int kFgHudSlots = 3;  // one being read, one ready and one being written
 constexpr UINT kFgHudBase = kDepthBase + kDepthSets * kDepthSetSize;
 constexpr UINT kPresBase = kFgHudBase + kFgHudSlots * kDepthSetSize;
@@ -98,10 +104,12 @@ enum : UINT {
     kComposeSrv = 42, // t0..t12 (13 SRVs: finished frame, HUD-less, mask, mask counts, previous mask, ...)
     kSplitSrv = 56,   // V8.3: t0 preHud, t1 worldHdr, t2 cockpitDepth, t3 postWorldHud, t4 postAircraftHud, t5 worldDepth
     kSplitUav = 62,   // V9.3: u0 worldOut, u1 cockpitOut, u2 worldHudOut, u3 exposureTex (16x16), u4 cockpitDistOut (half-res R16F)
+    kWarpSrv = 72,    // v0.10.0: t0 src_color, t1 src_depth, t2 src_ui, t3 src_mask, t4 src_seed
+    kWarpUav = 77,    // v0.10.0: u0 dst_out, +1 dst_seed
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
-           (local >= kConvUav && local < kComposeSrv) || (local >= kSplitUav);
+           (local >= kConvUav && local < kComposeSrv) || (local >= kSplitUav && local < kWarpSrv) || (local >= kWarpUav);
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -175,6 +183,7 @@ DXGI_FORMAT depth_srv_format(DXGI_FORMAT f) {
     }
 }
 
+#ifndef NO_ATW_STANDALONE
 // The colour space the game presents in, as DXGI names it.
 DXGI_COLOR_SPACE_TYPE dxgi_space(reshade::api::color_space cs, DXGI_FORMAT f) {
     switch (cs) {
@@ -186,6 +195,7 @@ DXGI_COLOR_SPACE_TYPE dxgi_space(reshade::api::color_space cs, DXGI_FORMAT f) {
                                                                       : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
 }
+#endif
 
 D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
     D3D12_RESOURCE_BARRIER b{};
@@ -226,7 +236,7 @@ using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER
                                        ID3DBlob**, ID3DBlob**);
 
 struct Blobs {
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, cockpit_mask, exposure_fit, split_layers, clear_cockpit_depth, cockpit_env_update, character_mask, blit_vs, blit_ps, compose_ps;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, clear_seed, fg_hud, fill, coverage, mask, near_mask, cockpit_mask, exposure_fit, split_layers, clear_cockpit_depth, cockpit_env_update, character_mask, layer1_seed, layer1_warp, blit_vs, blit_ps, compose_ps;
     int state = 0;  // 0 not tried, 1 ready, -1 failed
 } g_blobs;
 
@@ -253,6 +263,7 @@ bool compile_shaders() {
     const bool ok = one(shaders::kDepthCopy, "depth_copy", "main", "cs_5_1", g_blobs.depth_copy) &&
                     one(shaders::kFgHud, "fg_hud", "main", "cs_5_1", g_blobs.fg_hud) &&
                     one(shaders::kDepthConvert, "depth_convert", "main", "cs_5_1", g_blobs.depth_convert) &&
+                    one(shaders::kClearSeedDepth, "clear_seed", "main", "cs_5_1", g_blobs.clear_seed) &&
                     one(shaders::kFill, "fill", "main", "cs_5_1", g_blobs.fill) &&
                     one(shaders::kCoverage, "coverage", "main", "cs_5_1", g_blobs.coverage) &&
                     one(shaders::kMask, "mask", "main", "cs_5_1", g_blobs.mask) &&
@@ -263,6 +274,8 @@ bool compile_shaders() {
                     one(shaders::kClearCockpitDepth, "clear_cockpit_depth", "main", "cs_5_1", g_blobs.clear_cockpit_depth) &&
                     one(shaders::kCockpitEnvUpdate, "cockpit_env_update", "main", "cs_5_1", g_blobs.cockpit_env_update) &&
                     one(shaders::kCharacterMask, "character_mask", "main", "cs_5_1", g_blobs.character_mask) &&
+                    one(shaders::kLayer1Seed, "layer1_seed", "main", "cs_5_1", g_blobs.layer1_seed) &&
+                    one(shaders::kLayer1Warp, "layer1_warp", "main", "cs_5_1", g_blobs.layer1_warp) &&
                     one(shaders::kBlit, "blit_vs", "vs_main", "vs_5_1", g_blobs.blit_vs) &&
                     one(shaders::kBlit, "blit_ps", "ps_main", "ps_5_1", g_blobs.blit_ps) &&
                     one(shaders::kBlit, "compose_ps", "ps_compose", "ps_5_1", g_blobs.compose_ps);
@@ -768,8 +781,8 @@ struct Dev {
     UINT inc = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv0{};
     UINT rtv_inc = 0;
-    ComPtr<ID3D12RootSignature> cs_rs, cs_rs_split, gfx_rs;
-    ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_cockpit_mask, pso_exposure_fit, pso_split_layers, pso_clear_cockpit_depth, pso_cockpit_env, pso_blit, pso_compose;
+    ComPtr<ID3D12RootSignature> cs_rs, cs_rs_split, cs_rs_seed, cs_rs_warp, gfx_rs;
+    ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_clear_seed, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_cockpit_mask, pso_exposure_fit, pso_split_layers, pso_clear_cockpit_depth, pso_cockpit_env, pso_layer1_seed, pso_layer1_warp, pso_blit, pso_compose;
     ComPtr<ID3D12PipelineState> pso_character_mask, pso_fg_hud;
     ComPtr<ID3D12Resource> exposure; // V8: 1x1 RGBA16F dynamic exposure calibration texture
     DXGI_FORMAT blit_format = DXGI_FORMAT_UNKNOWN;
@@ -908,6 +921,7 @@ struct Frame {
     ComPtr<ID3D12Resource> bb_copy;            // the finished frame
     ComPtr<ID3D12Resource> hud[2];             // HUD-less captures
     ComPtr<ID3D12Resource> ui, out, mask, depth;  // warp in the game's frames
+    ComPtr<ID3D12Resource> seed_depth;            // v0.10.0: half-res R32_UINT target-space depth seed (in-band)
     ComPtr<ID3D12Resource> gen;                // warp in the game's frames: what Latewarp moves of a picture frame generation made
     Set sets[kSets];                           // own presentation
     // Difference masks carry only coverage. For translucent DLSS-G layers
@@ -1140,6 +1154,7 @@ struct Pres {
     PSlot slots[kPSlots];
     int next = 0;
     ComPtr<ID3D12Resource> out;
+    ComPtr<ID3D12Resource> seed_depth;  // v0.10.0: half-res R32_UINT forward-splatted target depth seed
     uint32_t out_w = 0, out_h = 0;
     ComPtr<ID3D12Resource> cockpit_env;       // V9: presenter-owned 2048x1024 RGBA16F 360x180 cockpit sphere (PSR state when idle)
     ComPtr<ID3D12Resource> cockpit_env_dist;  // V9.3: presenter-owned 2048x1024 R16F canonical pivot distance sphere (meters)
@@ -2609,6 +2624,7 @@ struct WarpInputs {
     ID3D12Resource* ui = nullptr;
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* mask = nullptr;
+    ID3D12Resource* seed_depth = nullptr;  // v0.10.0: half-res R32_UINT (UNORDERED_ACCESS)
     ID3D12Resource* matrix = nullptr;   // the matrix buffer the GPU reads (late-latched)
     WarpRoute route = WarpRoute::off;
     uint32_t w = 0, h = 0;
@@ -2701,6 +2717,83 @@ bool evaluate_latewarp(ID3D12GraphicsCommandList* list, const WarpInputs& in) {
     return true;
 }
 
+// v0.10.0 Phase 1: Owned HLSL Layer-1 O(1) Forward-Seeded 6-DoF Depth Warper (replaces NVIDIA Latewarp).
+bool evaluate_custom_warp(ID3D12GraphicsCommandList* list, const WarpInputs& in, UINT srv_base, UINT uav_base,
+                          float near_o, float far_o, bool use_depth) {
+    if (!g_dev.pso_layer1_warp || !g_dev.cs_rs_warp || !in.hudless || !in.depth || !in.out || !in.matrix) return false;
+    const DXGI_FORMAT color_fmt = typed_format(in.hudless->GetDesc().Format);
+    const DXGI_FORMAT ui_fmt = in.ui ? typed_format(in.ui->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM;
+    const bool use_seed = use_depth && in.seed_depth && g_dev.pso_clear_seed && g_dev.pso_layer1_seed && g_dev.cs_rs_seed;
+    const uint32_t sw = (in.w + 1) / 2;
+    const uint32_t sh = (in.h + 1) / 2;
+    write_srv(srv_base + 0, in.hudless, color_fmt);
+    write_srv(srv_base + 1, in.depth, kWarpDepthFormat);
+    write_srv(srv_base + 2, in.ui, ui_fmt);
+    write_srv(srv_base + 3, in.mask, in.mask ? kMaskFormat : DXGI_FORMAT_R8_UNORM);
+    write_srv(srv_base + 4, use_seed ? in.seed_depth : nullptr, DXGI_FORMAT_R32_UINT);
+    write_uav(uav_base + 0, in.out, kWarpFormat);
+    if (use_seed) write_uav(uav_base + 1, in.seed_depth, DXGI_FORMAT_R32_UINT);
+
+    const float n = std::max(near_o, 1e-4f);
+    const float f = std::max(far_o, n * 2.0f);
+    const float w_min = std::max(n * 1.5f, 1.5f);
+    const float z_min_world = std::clamp((f / (f - n)) * (1.0f - n / w_min), 0.05f, 0.995f);
+    const uint32_t flags = (in.ui ? 1u : 0u) | (in.mask ? 2u : 0u) | (use_depth ? 4u : 0u) | (use_seed ? 8u : 0u);
+    struct CustomWarpConst {
+        uint32_t w, h;
+        float z_min_world;
+        uint32_t flags;
+        uint32_t seed_w, seed_h;
+        uint32_t pad[2];
+    } pc{in.w, in.h, z_min_world, flags, use_seed ? sw : 0u, use_seed ? sh : 0u, {0u, 0u}};
+
+    ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
+    list->SetDescriptorHeaps(1, heaps);
+
+    if (use_seed) {
+        // Pass 5a-1: Clear half-res target depth seed to 1.0f (0x3F800000u)
+        struct { uint32_t w, h, val, pad; } cc{sw, sh, 0x3F800000u, 0u};
+        list->SetComputeRootSignature(g_dev.cs_rs.Get());
+        list->SetPipelineState(g_dev.pso_clear_seed.Get());
+        list->SetComputeRoot32BitConstants(0, 4, &cc, 0);
+        list->SetComputeRootDescriptorTable(2, gpu_at(uav_base + 1));
+        list->Dispatch((sw + 15) / 16, (sh + 15) / 16, 1);
+
+        D3D12_RESOURCE_BARRIER uavb{};
+        uavb.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavb.UAV.pResource = in.seed_depth;
+        list->ResourceBarrier(1, &uavb);
+
+        // Pass 5a-2: Half-res forward depth splat via InterlockedMin (O(1) independent of airspeed)
+        list->SetComputeRootSignature(g_dev.cs_rs_seed.Get());
+        list->SetPipelineState(g_dev.pso_layer1_seed.Get());
+        list->SetComputeRoot32BitConstants(0, 8, &pc, 0);
+        list->SetComputeRootConstantBufferView(1, in.matrix->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(2, gpu_at(srv_base + 1));
+        list->SetComputeRootDescriptorTable(3, gpu_at(uav_base + 1));
+        list->Dispatch((sw + 7) / 8, (sh + 7) / 8, 1);
+
+        barrier(list, in.seed_depth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
+    }
+
+    // Pass 5b: Full-res O(1) guided inverse warp + 5-tap clamped Catmull-Rom
+    list->SetComputeRootSignature(g_dev.cs_rs_warp.Get());
+    list->SetPipelineState(g_dev.pso_layer1_warp.Get());
+    list->SetComputeRoot32BitConstants(0, 8, &pc, 0);
+    list->SetComputeRootConstantBufferView(1, in.matrix->GetGPUVirtualAddress());
+    list->SetComputeRootDescriptorTable(2, gpu_at(srv_base));
+    list->SetComputeRootDescriptorTable(3, gpu_at(uav_base + 0));
+    list->Dispatch((in.w + 7) / 8, (in.h + 7) / 8, 1);
+
+    if (use_seed) {
+        barrier(list, in.seed_depth, kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    std::snprintf(g_lw.status, sizeof(g_lw.status), "custom HLSL v0.10.2 (%ux%u)", in.w, in.h);
+    g_lw.last_error = 0;
+    return true;
+}
+
 // ----------------------------------------------------------------------------------------------------
 // Device objects
 // ----------------------------------------------------------------------------------------------------
@@ -2773,6 +2866,7 @@ void teardown() {
     g_dev.pso_depth_copy.Reset();
     g_dev.pso_fg_hud.Reset();
     g_dev.pso_depth_convert.Reset();
+    g_dev.pso_clear_seed.Reset();
     g_dev.pso_fill.Reset();
     g_dev.pso_coverage.Reset();
     g_dev.pso_mask.Reset();
@@ -2784,12 +2878,16 @@ void teardown() {
     g_dev.pso_split_layers.Reset();
     g_dev.pso_clear_cockpit_depth.Reset();
     g_dev.pso_cockpit_env.Reset();
+    g_dev.pso_layer1_seed.Reset();
+    g_dev.pso_layer1_warp.Reset();
     g_dev.pso_character_mask.Reset();
     g_dev.exposure.Reset();
     g_dev.compose_format = DXGI_FORMAT_UNKNOWN;
     g_dev.blit_format = DXGI_FORMAT_UNKNOWN;
     g_dev.cs_rs.Reset();
     g_dev.cs_rs_split.Reset();
+    g_dev.cs_rs_seed.Reset();
+    g_dev.cs_rs_warp.Reset();
     g_dev.gfx_rs.Reset();
     g_dev.heap.Reset();
     g_dev.rtv_heap.Reset();
@@ -2813,6 +2911,11 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     {
         std::lock_guard<std::mutex> lock(g_ngx_dev_mutex);
         dev = g_ngx_device;
+    }
+    // v0.10.1 Phase 2: Standalone Custom HLSL + no_bridge initializes directly on the native D3D12 device
+    // with ZERO DLSS / NGX / Streamline dependency.
+    if (!dev && g_settings.warp_engine == 0 && g_settings.no_bridge_enable && native) {
+        dev = native;
     }
     if (!dev) {
         std::snprintf(why, why_size, "waiting for the game's first DLSS frame (turn DLSS on)");
@@ -2869,7 +2972,8 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
         } else if (i < kPresBase) {
             uav = (i - kDepthBase) % kDepthSetSize >= 4;
         } else {
-            uav = (i - kPresBase) % kPSlotDescriptors >= 18;
+            const UINT local = (i - kPresBase) % kPSlotDescriptors;
+            uav = (local >= 18 && local < 22) || local >= 26;
         }
         if (uav)
             write_uav(i, nullptr, DXGI_FORMAT_R32_FLOAT);
@@ -2883,6 +2987,12 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.split_layers->GetBufferPointer(), g_blobs.split_layers->GetBufferSize(),
                                              IID_PPV_ARGS(&g_dev.cs_rs_split))))
         return fail("CreateRootSignature (compute split)", hr);
+    if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.layer1_seed->GetBufferPointer(), g_blobs.layer1_seed->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_dev.cs_rs_seed))))
+        return fail("CreateRootSignature (compute seed)", hr);
+    if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.layer1_warp->GetBufferPointer(), g_blobs.layer1_warp->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_dev.cs_rs_warp))))
+        return fail("CreateRootSignature (compute warp)", hr);
     if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.blit_vs->GetBufferPointer(), g_blobs.blit_vs->GetBufferSize(),
                                              IID_PPV_ARGS(&g_dev.gfx_rs))))
         return fail("CreateRootSignature (graphics)", hr);
@@ -2897,6 +3007,8 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
         logf(Log::warning, "DLSS-G HUD snapshot unavailable (0x%08X)", unsigned(hr));
     if (FAILED(hr = compute_pso(g_blobs.depth_convert.Get(), g_dev.pso_depth_convert)))
         return fail("CreateComputePipelineState (depth conversion)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.clear_seed.Get(), g_dev.pso_clear_seed)))
+        return fail("CreateComputePipelineState (clear seed)", hr);
     if (FAILED(hr = compute_pso(g_blobs.fill.Get(), g_dev.pso_fill))) return fail("CreateComputePipelineState (fill)", hr);
     if (FAILED(hr = compute_pso(g_blobs.coverage.Get(), g_dev.pso_coverage))) return fail("CreateComputePipelineState (coverage)", hr);
     if (FAILED(hr = compute_pso(g_blobs.mask.Get(), g_dev.pso_mask))) return fail("CreateComputePipelineState (mask)", hr);
@@ -2906,6 +3018,10 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = compute_pso(g_blobs.split_layers.Get(), g_dev.pso_split_layers, g_dev.cs_rs_split.Get()))) return fail("CreateComputePipelineState (split layers)", hr);
     if (FAILED(hr = compute_pso(g_blobs.clear_cockpit_depth.Get(), g_dev.pso_clear_cockpit_depth))) return fail("CreateComputePipelineState (clear cockpit depth)", hr);
     if (FAILED(hr = compute_pso(g_blobs.cockpit_env_update.Get(), g_dev.pso_cockpit_env))) return fail("CreateComputePipelineState (cockpit env)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.layer1_seed.Get(), g_dev.pso_layer1_seed, g_dev.cs_rs_seed.Get())))
+        return fail("CreateComputePipelineState (layer1 seed)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.layer1_warp.Get(), g_dev.pso_layer1_warp, g_dev.cs_rs_warp.Get())))
+        return fail("CreateComputePipelineState (layer1 warp)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
         return fail("CreateComputePipelineState (character mask)", hr);
     g_dev.exposure = make_texture(16, 16, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -3106,7 +3222,9 @@ bool ensure_inband_textures() {
     f.out = make_texture(f.w, f.h, kWarpFormat, uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Reflex2Warp output");
     f.mask = make_texture(f.w, f.h, kMaskFormat, uav, kAllSrv, L"Reflex2Warp weapon mask");
     f.depth = make_texture(f.w, f.h, kWarpDepthFormat, uav, kNpsr, L"Reflex2Warp depth");
-    return f.ui && f.out && f.mask && f.depth && f.gen;
+    f.seed_depth = make_texture((f.w + 1) / 2, (f.h + 1) / 2, DXGI_FORMAT_R32_UINT, uav,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Reflex2Warp seed depth");
+    return f.ui && f.out && f.mask && f.depth && f.seed_depth && f.gen;
 }
 
 // The sets handed to the presenter.
@@ -3260,7 +3378,9 @@ const char* skip_reason(bool foreground) {
     }
     if (!testing && g_settings.skip_when_cursor && cursor_visible()) return "paused: mouse cursor visible (menu or ReShade overlay)";
     if (g_fg.on && !g_settings.fg_support) return "paused: DLSS Frame Generation is on (warping with it is off under Advanced)";
-    if (g_settings.skip_when_no_dlss && ms_since(hooks::g_info.dlss_qpc.load()) > 250.0) return "paused: no DLSS in this frame";
+    if (g_settings.skip_when_no_dlss && !(g_settings.warp_engine == 0 && g_settings.no_bridge_enable) &&
+        ms_since(hooks::g_info.dlss_qpc.load()) > 250.0)
+        return "paused: no DLSS in this frame";
     if (!testing && !g_input.alive()) return "paused: mouse helper (reflex2warp_input.exe) is not running";
     return nullptr;
 }
@@ -3333,6 +3453,11 @@ void publish(WarpStatus& st, uint64_t frame) {
         if (g_settings.no_bridge_enable && no_bridge::has_recent_world_depth()) sflags |= NO_WARP_ST_FOUR_LAYER;
         if (g_settings.clean_warp > 0 && g_route_share[0].load(std::memory_order_relaxed) > 0.01f) sflags |= NO_WARP_ST_CLEAN_WARP;
         if (st.rtss_fallback) sflags |= NO_WARP_ST_RTSS_FALLBACK;
+        if (g_settings.warp_engine == 0) sflags |= NO_WARP_ST_CUSTOM_WARP;
+        if (g_settings.no_bridge_enable && no_bridge::has_recent_render_event()) sflags |= NO_WARP_ST_RENDER_HANDSHAKE;
+#ifdef NO_ATW_STANDALONE
+        sflags |= NO_WARP_ST_STANDALONE_HOST;
+#endif
         ns.flags = sflags;
         ns.qpcTimestamp = now_pub;
         ns.qpcFrequency = qpc_freq();
@@ -3444,6 +3569,30 @@ bool current_direct_camera(const Prep& p) {
 
 void pick_camera(Prep& p) {
     p.cam_match = camera::find(p.by_index, p.present_index, p.cam, p.frame);
+    // v0.10.0 Phase 2: Standalone DLSS-free / Streamline-free camera & frame-ID resolution from no_bridge.
+    // Uses Unity's deterministic render-thread NoAtwRenderEvent(Time.frameCount) handshake (exact match=2),
+    // falling back to the newest populated 16-slot ring entry (match=1) if the render event has not fired yet.
+    if (g_settings.no_bridge_enable && (!p.cam_match || !p.cam.has_index || (g_settings.warp_engine == 0 && no_bridge::has_recent_render_event()))) {
+        uint32_t nb_frame = 0;
+        int64_t nb_qpc = 0;
+        bool exact_rt = no_bridge::latest_render_frame(nb_frame, nb_qpc) && ms_since(nb_qpc) <= 250.0;
+        if (!exact_rt) {
+            no_bridge::FrameRecord latest;
+            if (no_bridge::find_latest_frame(latest) && latest.frame_index != 0) {
+                nb_frame = latest.frame_index;
+            }
+        }
+        camera::FrameCam nb_cam;
+        if (nb_frame != 0 && no_bridge::evaluate_frame_cam(p.frame, nb_cam, nb_frame, /*from_ngx=*/false)) {
+            p.cam = nb_cam;
+            p.cam_match = exact_rt ? 2 : 1;
+            if (exact_rt && !p.by_index) {
+                p.by_index = true;
+                p.present_index = nb_frame;
+            }
+            return;
+        }
+    }
     if (!g_fg.on || !p.by_index || p.cam_match == 2) return;
     if (g_fg.direct_camera.valid && p.present_index == g_fg.index && p.frame >= g_fg.direct_camera.present &&
         p.frame - g_fg.direct_camera.present < 8 && ms_since(g_fg.direct_camera.qpc) < 100.0) {
@@ -5374,8 +5523,8 @@ bool fg_hud_gap(const Prep& p) {
 }
 
 // Warp in the game's frames: the frame is warped once and written back into the game's back buffer.
-void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
-    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+void warp_in_band_native(ID3D12CommandQueue* native_queue, void (*flush_fn)(void*), void* flush_ctx,
+                         ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
     if (!present_queue_ready(native_queue, st)) return;
     const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
     const uint32_t w = uint32_t(bbd.Width), h = bbd.Height;
@@ -5395,7 +5544,8 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     if (!begin_frame(p, st)) return;
     Slot& s = *p.slot;
     ID3D12GraphicsCommandList* L = p.L;
-    if (!ensure_latewarp(L, w, h, &wait_idle)) {
+    const bool use_custom_warp = (g_settings.warp_engine == 0) && g_dev.pso_layer1_warp && g_dev.cs_rs_warp;
+    if (!use_custom_warp && !ensure_latewarp(L, w, h, &wait_idle)) {
         L->Close();
         std::snprintf(st.state, sizeof(st.state), "Frame Warp is not available: %s", g_lw.status);
         return;
@@ -5423,6 +5573,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     in.ui = p.hud_used && !cam.blend_ui ? f.ui.Get() : nullptr;
     in.depth = f.depth.Get();
     in.mask = p.masked ? f.mask.Get() : nullptr;
+    in.seed_depth = f.seed_depth.Get();
     in.matrix = s.matrix.Get();
     in.w = w;
     in.h = h;
@@ -5430,7 +5581,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     st.hud_guarded = !big_ui && fg_hud_gap(p);
     const bool can_warp = !big_ui && !st.hud_guarded && timed;
     View submitted;
-    if (can_warp) {
+    if (can_warp && !use_custom_warp) {
         const int64_t now = qpc_now();
         // (The aim moves on until the GPU runs the warp: never final when it is recorded.)
         in.route = select_route(cam, h, frame, now, false, [&] {
@@ -5440,7 +5591,9 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
             return submitted;
         });
     }
-    const bool warped = can_warp && evaluate_latewarp(L, in);
+    const bool warped = can_warp && (use_custom_warp
+        ? evaluate_custom_warp(L, in, p.base + kWarpSrv, p.base + kWarpUav, cam.near_o, cam.far_o, cam.depth)
+        : evaluate_latewarp(L, in));
     st.movement_warped = warped && target.move;
     const bool clean = warped && in.route == WarpRoute::clean;
 
@@ -5479,9 +5632,9 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         return;
     }
 
-    // Submit on the present queue, after anything ReShade still has queued. (The blit's edge smear reads the slot's
+    // Submit on the present queue, after anything the host still has queued. (The blit's edge smear reads the slot's
     // matrix buffer: after a clean pass it holds that pass's view and stays as it is.)
-    queue->flush_immediate_command_list();
+    if (flush_fn) flush_fn(flush_ctx);
     bool view_ok = clean;
     if (clean) {
         store_matrix(s.matrix_ptr, g_lw.fixed.matrix);
@@ -5579,8 +5732,8 @@ View read_background(ID3D12Resource* data, const CamParams& c) {
 }
 
 // Own presentation: the finished frame, HUD layer and mask go into a set for the presenter.
-void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
-    auto* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
+void capture_for_presenter_native(ID3D12CommandQueue* native_queue, void (*flush_fn)(void*), void* flush_ctx,
+                                  ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
     if (!present_queue_ready(native_queue, st)) return;
     const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
     const uint32_t w = uint32_t(bbd.Width), h = bbd.Height;
@@ -5793,7 +5946,7 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
         st.movement_warped = cam.refresh.move;
     }
 
-    queue->flush_immediate_command_list();
+    if (flush_fn) flush_fn(flush_ctx);
     // The presenter's GPU work may still read the set (short; normally long finished).
     if (wait_value) {
         ComPtr<ID3D12Fence> pres_fence;
@@ -5854,9 +6007,10 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
         logf(Log::info,
              "own presentation: game %.0f fps, %.0f pictures/s received, %.0f used, %.0f warps/s submitted, %.0f%% of them late; the "
              "presenter's GPU work starts %.1f ms after it is submitted (90%%: %.1f ms) and takes %.2f ms; %d frame(s) queued ahead; "
-             "no_bridge: active=%d cockpit=%d fl=%d wsdr=%d achud=%d head=%d ml=%d hud=%s cov=%.1f%% hptr=0x%llx hok=%d hst=0x%X w=%.1f deg/s v=%.1f m/s age=%.1f ms extraps=%llu",
+             "no_bridge: eng=%s hs=%d active=%d cockpit=%d fl=%d wsdr=%d achud=%d head=%d ml=%d hud=%s cov=%.1f%% hptr=0x%llx hok=%d hst=0x%X w=%.1f deg/s v=%.1f m/s age=%.1f ms extraps=%llu",
              g_game_fps, g_picture_fps, g_pres_new_fps.load(), g_pres_fps.load(), g_pres_late.load() * 100.0f, g_pres_gpu_wait.load(),
              g_pres_gpu_wait_hi.load(), g_pres_gpu_work.load(), g_pres_queued.load(),
+             (g_settings.warp_engine == 0) ? "hlsl" : "lw", no_bridge::has_recent_render_event() ? 1 : 0,
              nb.active ? 1 : 0, nb.cockpit ? 1 : 0, p.nb_four_layer ? 1 : 0, p.nb_world_is_sdr ? 1 : 0, p.nb_post_world_hud_res ? 1 : 0,
              nb.head_moving ? 1 : 0, nb.mouse_look ? 1 : 0, hud_source_name(st.hud_source), g_last_coverage * 100.0f,
              static_cast<unsigned long long>(nb.hudless_ptr), nb.hudless_ready ? 1 : 0, nb.hudless_state,
@@ -5903,6 +6057,7 @@ void release_presenter() {
     g_pres.ts_freq = 0;
     g_pres.low_latency = false;
     g_pres.out.Reset();
+    g_pres.seed_depth.Reset();
     g_pres.out_w = g_pres.out_h = 0;
     g_pres.cockpit_env.Reset();
     g_pres.cockpit_env_dist.Reset();
@@ -6592,7 +6747,8 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         }
         ID3D12GraphicsCommandList* L = ps.list.Get();
         if (g_pres.ts_heap) L->EndQuery(g_pres.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(pi * 2));
-        if (!ensure_latewarp(L, w, h, &wait_pres_idle)) {
+        const bool use_custom_warp = (g_settings.warp_engine == 0) && g_dev.pso_layer1_warp && g_dev.cs_rs_warp;
+        if (!use_custom_warp && !ensure_latewarp(L, w, h, &wait_pres_idle)) {
             L->Close();
             char text[300];
             std::snprintf(text, sizeof(text), "Frame Warp is not available: %s", g_lw.status);
@@ -6606,8 +6762,10 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             }
             g_pres.out = make_texture(w, h, kWarpFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                       L"Reflex2Warp presenter output");
-            g_pres.out_w = g_pres.out ? w : 0;
-            g_pres.out_h = g_pres.out ? h : 0;
+            g_pres.seed_depth = make_texture((w + 1) / 2, (h + 1) / 2, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Reflex2Warp presenter seed depth");
+            g_pres.out_w = (g_pres.out && g_pres.seed_depth) ? w : 0;
+            g_pres.out_h = (g_pres.out && g_pres.seed_depth) ? h : 0;
         }
         constexpr uint32_t kEnvW = 2048, kEnvH = 1024;
         if (!g_pres.cockpit_env || !g_pres.cockpit_env_dist) {
@@ -6675,6 +6833,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         in.ui = shown.hud && !shown.cam.blend_ui ? shown.ui.Get() : nullptr;
         in.depth = shown.depth.Get();
         in.mask = apply_mask ? shown.mask.Get() : nullptr;
+        in.seed_depth = g_pres.seed_depth.Get();
         in.matrix = ps.matrix.Get();
         in.w = w;
         in.h = h;
@@ -6692,15 +6851,22 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         View nb_sampled_view;
         bool have_nb_sampled = false;
         const CamParams* prev_cam_ptr = use_prev_fill ? &shown.prev_cam : nullptr;
-        in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || nb_v7_fixed || (!shown.cam.grouped && presenter_aim_stable(due, aim_now)),
-                                [&] {
-                                    if (fixed_refresh) return fixed_view;
-                                    nb_sampled_view = presenter_view(std::max(aim_now, due), shown.cam);
-                                    have_nb_sampled = true;
-                                    return nb_sampled_view;
-                                },
-                                prev_cam_ptr, use_curr_color, use_cockpit_env);
-        if (!evaluate_latewarp(L, in)) {
+        if (!use_custom_warp) {
+            in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || nb_v7_fixed || (!shown.cam.grouped && presenter_aim_stable(due, aim_now)),
+                                    [&] {
+                                        if (fixed_refresh) return fixed_view;
+                                        nb_sampled_view = presenter_view(std::max(aim_now, due), shown.cam);
+                                        have_nb_sampled = true;
+                                        return nb_sampled_view;
+                                    },
+                                    prev_cam_ptr, use_curr_color, use_cockpit_env);
+        } else {
+            in.route = WarpRoute::off;
+        }
+        const bool warp_ok = use_custom_warp
+            ? evaluate_custom_warp(L, in, base + 22, base + 27, shown.cam.near_o, shown.cam.far_o, shown.cam.depth)
+            : evaluate_latewarp(L, in);
+        if (!warp_ok) {
             L->Close();
             if (in.route == WarpRoute::clean && g_lw.fixed_failed) continue;
             char text[300];
@@ -6891,14 +7057,31 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
 
         // (The blit's edge smear reads the slot's matrix buffer: after a clean pass it holds that pass's view.)
         bool view_ok = true;
+#ifdef EVAL_HARNESS
+        int64_t eval_sample_qpc = qpc_now();
+        float eval_yaw_deg = 0.0f, eval_pitch_deg = 0.0f, eval_roll_deg = 0.0f;
+#endif
         if (in.route == WarpRoute::clean) {
             store_matrix(ps.matrix_ptr, g_lw.fixed.matrix);
         } else if (fixed_refresh) {
             view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, fixed_view, prev_cam_ptr, use_curr_color, use_cockpit_env);
+#ifdef EVAL_HARNESS
+            constexpr float kRadToDeg = 57.295779513f;
+            eval_yaw_deg = (fixed_view.has_quat_pose ? fixed_view.rot_vec[1] : fixed_view.yaw) * kRadToDeg;
+            eval_pitch_deg = (fixed_view.has_quat_pose ? fixed_view.rot_vec[0] : fixed_view.pitch) * kRadToDeg;
+            eval_roll_deg = (fixed_view.has_quat_pose ? fixed_view.rot_vec[2] : 0.0f) * kRadToDeg;
+#endif
         } else {
             // Sample once per refresh before Execute. Present can block until
             // after both the warp and its edge fill have read this buffer.
             const View v = (nb_v7_fixed && have_nb_sampled) ? nb_sampled_view : presenter_view(std::max(qpc_now(), due), shown.cam);
+#ifdef EVAL_HARNESS
+            eval_sample_qpc = qpc_now();
+            constexpr float kRadToDeg = 57.295779513f;
+            eval_yaw_deg = (v.has_quat_pose ? v.rot_vec[1] : v.yaw) * kRadToDeg;
+            eval_pitch_deg = (v.has_quat_pose ? v.rot_vec[0] : v.pitch) * kRadToDeg;
+            eval_roll_deg = (v.has_quat_pose ? v.rot_vec[2] : 0.0f) * kRadToDeg;
+#endif
             view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, v, prev_cam_ptr, use_curr_color, use_cockpit_env);
             if (view_ok && v.fg_mouse) ++g_fg_mouse_own;
         }
@@ -6909,6 +7092,16 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         ps.timed = g_pres.ts_heap != nullptr;
         const uint32_t present_sync = sync ? 1u : (dcomp_div >= 2 ? uint32_t(dcomp_div) : 0u);
         const HRESULT hr = overlay.present(due, present_sync);
+#ifdef EVAL_HARNESS
+        {
+            const int64_t eval_present_qpc = qpc_now();
+            int64_t eval_mx = 0, eval_my = 0;
+            g_input.read(eval_mx, eval_my);
+            const uint32_t eval_d3d_err = eval_hook::poll_d3d12_debug_errors(g_dev.native);
+            eval_hook::publish_present(sequence, eval_present_qpc, eval_sample_qpc, eval_mx, eval_my,
+                                       eval_yaw_deg, eval_pitch_deg, eval_roll_deg, eval_d3d_err);
+        }
+#endif
         const uint64_t value = ++g_pres.fence_next;
         if (FAILED(g_pres.queue->Signal(g_pres.fence.Get(), value))) {
             error("presenter fence signal failed", 0.0);
@@ -7072,9 +7265,7 @@ bool update_presentation_mode(bool want_own) {
 }
 
 // The game's window, back buffer and colour space for the overlay.
-void publish_target(reshade::api::swapchain* swapchain, const D3D12_RESOURCE_DESC& bbd) {
-    const HWND hwnd = static_cast<HWND>(swapchain->get_hwnd());
-    const DXGI_COLOR_SPACE_TYPE space = dxgi_space(swapchain->get_color_space(), bbd.Format);
+void publish_target_native(HWND hwnd, DXGI_COLOR_SPACE_TYPE space, const D3D12_RESOURCE_DESC& bbd) {
     std::lock_guard<std::mutex> lock(g_sets_mutex);
     g_pub.hwnd = hwnd;
     g_pub.fps_cap = g_settings.present_fps_cap;
@@ -7083,6 +7274,20 @@ void publish_target(reshade::api::swapchain* swapchain, const D3D12_RESOURCE_DES
     g_pub.format = typed_format(bbd.Format);
     g_pub.space = space;
 }
+#ifndef NO_ATW_STANDALONE
+void flush_reshade_queue(void* ctx) {
+    static_cast<reshade::api::command_queue*>(ctx)->flush_immediate_command_list();
+}
+void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
+    warp_in_band_native(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()), &flush_reshade_queue, queue, bb, frame, st);
+}
+void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
+    capture_for_presenter_native(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()), &flush_reshade_queue, queue, bb, frame, st);
+}
+void publish_target(reshade::api::swapchain* swapchain, const D3D12_RESOURCE_DESC& bbd) {
+    publish_target_native(static_cast<HWND>(swapchain->get_hwnd()), dxgi_space(swapchain->get_color_space(), bbd.Format), bbd);
+}
+#endif
 
 // ReShade.log notes when the game's camera stops or starts turning with the mouse, and the pivot estimate.
 void log_camera_changes() {
@@ -7164,25 +7369,45 @@ void Warp::toggle_calibration() {
     logf(Log::info, "calibration: %s", g_calib_result);
 }
 
+#ifndef NO_ATW_STANDALONE
 void Warp::on_init_swapchain(reshade::api::swapchain*) {
     // The frame textures follow the new back buffers at the next present (ensure_frame).
 }
 
 void Warp::on_destroy_swapchain(reshade::api::swapchain*) {
+    on_destroy_swapchain_native();
+}
+
+void Warp::on_destroy_device(reshade::api::device* device) {
+    on_destroy_device_native(device ? reinterpret_cast<ID3D12Device*>(device->get_native()) : nullptr);
+}
+
+void Warp::on_init_command_list(reshade::api::command_list* cmd_list) {
+    if (t_want_native_list && cmd_list) t_native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+}
+#endif
+
+void Warp::on_destroy_swapchain_native() {
     hide_overlay("the game recreates its swap chain");
     camera::clear_batches();
     // Our lists that use the back buffers must finish before the game resizes or releases them.
     if (g_dev.ready.load()) wait_idle();
 }
 
-void Warp::on_destroy_device(reshade::api::device* device) {
-    if (g_dev.ready.load() && device && reinterpret_cast<ID3D12Device*>(device->get_native()) == g_dev.native) teardown();
+void Warp::on_destroy_device_native(ID3D12Device* device) {
+    if (g_dev.ready.load() && device && device == g_dev.native) teardown();
     std::lock_guard<std::mutex> lock(g_ngx_dev_mutex);
     g_ngx_device.Reset();
 }
 
-void Warp::on_init_command_list(reshade::api::command_list* cmd_list) {
-    if (t_want_native_list && cmd_list) t_native_list = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+void Warp::shutdown_native() {
+    teardown();
+    std::lock_guard<std::mutex> lock(g_ngx_dev_mutex);
+    g_ngx_device.Reset();
+}
+
+bool Warp::is_own_command_thread() {
+    return t_own_commands;
 }
 
 bool Warp::wants_capture(HudSource source) const {
@@ -7511,6 +7736,104 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     }
 }
 
+void Warp::on_present_native(ID3D12Device* native_dev, ID3D12CommandQueue* native_queue, ID3D12Resource* bb,
+                             HWND hwnd, DXGI_COLOR_SPACE_TYPE space) {
+    const uint64_t frame = g_presents.load();
+    struct Advance {
+        ~Advance() { g_presents.fetch_add(1); }
+    } advance;
+    if (!native_dev || !native_queue || !bb) return;
+
+    hooks::poll();
+    track_fg();
+    dig(frame);
+    {
+        static int64_t s_last_ini_check = 0;
+        const int64_t t_chk = qpc_now();
+        if (!s_last_ini_check || qpc_ms(t_chk - s_last_ini_check) >= 250.0) {
+            s_last_ini_check = t_chk;
+            reload_settings_if_changed();
+        }
+    }
+    if (frame % 120 == 0) g_latewarp_dll = GetModuleHandleW(L"nvngx_latewarp.dll") != nullptr;
+    {
+        const int64_t now = qpc_now();
+        static int64_t start = now;
+        static bool fg = g_fg.on;
+        static unsigned frames = 0, pictures = 0;
+        const double ms = qpc_ms(now - start);
+        if (fg != g_fg.on || ms > 2000.0) {
+            fg = g_fg.on;
+            start = now;
+            frames = pictures = 0;
+            g_game_fps = g_picture_fps = 0;
+        } else if (ms >= 1000.0) {
+            g_game_fps = float(frames * 1000.0 / ms);
+            g_picture_fps = float(pictures * 1000.0 / ms);
+            start = now;
+            frames = pictures = 0;
+        }
+        ++pictures;
+        if (!fg || (g_fg.by_index && g_fg.cadence.place == 0)) ++frames;
+    }
+
+    int64_t mx = 0, my = 0;
+    g_input.read(mx, my);
+    g_hist_x[frame % 32] = mx;
+    g_hist_y[frame % 32] = my;
+    g_hist_qpc[frame % 32] = qpc_now();
+
+    const bool foreground = is_foreground();
+    if (foreground) handle_keys();
+    log_camera_changes();
+
+    WarpStatus st;
+    if (g_reset_requested.exchange(false)) {
+        logf(Log::info, "the game created a new device; recreating ATW objects");
+        teardown();
+    }
+    if (g_dev.removed.load()) return;
+
+    const bool overlay_mode = update_presentation_mode(g_settings.present_mode != 0);
+
+    const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
+    st.width = uint32_t(bbd.Width);
+    st.height = bbd.Height;
+    g_capture.sdr = (space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+    if (overlay_mode) publish_target_native(hwnd, space, bbd);
+
+    if (const char* skip = skip_reason(foreground)) {
+        if (overlay_mode) hide_overlay(skip);
+        std::snprintf(st.state, sizeof(st.state), "%s", skip);
+        publish(st, frame);
+        return;
+    }
+    if (bbd.SampleDesc.Count != 1 || !bbd.Width || !bbd.Height) {
+        if (overlay_mode) hide_overlay("unsupported back buffer");
+        std::snprintf(st.state, sizeof(st.state), "unsupported back buffer (multisampled)");
+        publish(st, frame);
+        return;
+    }
+    if (!init_device(native_dev, st.state, sizeof(st.state))) {
+        if (overlay_mode) hide_overlay(st.state);
+        publish(st, frame);
+        return;
+    }
+
+    if (overlay_mode) {
+        start_presenter();
+        g_capture.frame = frame;
+        g_capture.hwnd = hwnd;
+        capture_for_presenter_native(native_queue, nullptr, nullptr, bb, frame, st);
+        publish(st, frame);
+        return;
+    }
+
+    warp_in_band_native(native_queue, nullptr, nullptr, bb, frame, st);
+    publish(st, frame);
+}
+
+#ifndef NO_ATW_STANDALONE
 void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain) {
     const uint64_t frame = g_presents.load();
     struct Advance {
@@ -7706,5 +8029,6 @@ void Warp::on_reshade_present(reshade::api::effect_runtime* runtime) {
     }
     publish(st, g_capture.frame);
 }
+#endif
 
 }  // namespace r2w

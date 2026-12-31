@@ -1,15 +1,15 @@
 cmake_minimum_required(VERSION 3.20)
 project(reflex2warp LANGUAGES C CXX)
 
-# Reflex2Warp ReShade add-on (reflex2warp.addon64) and its mouse helper (reflex2warp_input.exe).
-# 64-bit Windows, MSVC. The add-on links no D3D import libraries (ReShade may itself be installed as
-# d3d12.dll or dxgi.dll); the shader compiler is loaded at run time.
+# Nuclear Option ATW native runtime (NoAtwNative.dll — standalone zero-ReShade BepInEx runtime)
+# plus legacy ReShade add-on target (reflex2warp.addon64) and raw mouse helper (reflex2warp_input.exe).
+# 64-bit Windows, MSVC.
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-# MinHook and the NGX SDK headers are not kept in this repository: build.bat fetches them into deps\.
+# MinHook and optional NGX SDK headers (only needed for legacy Latewarp A/B): build.bat fetches them into deps\.
 set(R2W_DEPS ${CMAKE_CURRENT_SOURCE_DIR}/deps CACHE PATH "Folder holding minhook/ and Streamline/ (build.bat fetches both)")
 set(MINHOOK_DIR ${R2W_DEPS}/minhook)
 set(NGX_INCLUDE ${R2W_DEPS}/Streamline/external/ngx-sdk/include)
@@ -24,6 +24,26 @@ add_library(minhook STATIC
     ${MINHOOK_DIR}/src/hde/hde64.c)
 target_include_directories(minhook PUBLIC ${MINHOOK_DIR}/include)
 
+# Standalone BepInEx-loaded native D3D12 ATW runtime (ZERO ReShade / ZERO ImGui).
+add_library(NoAtwNative SHARED
+    src/standalone_host.cpp
+    src/camera.cpp
+    src/hooks.cpp
+    src/input_client.cpp
+    src/no_bridge.cpp
+    src/overlay.cpp
+    src/settings.cpp
+    src/warp.cpp)
+set_target_properties(NoAtwNative PROPERTIES PREFIX "" SUFFIX ".dll")
+target_include_directories(NoAtwNative PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../shared
+    ${NGX_INCLUDE}
+    ${MINHOOK_DIR}/src)
+target_compile_definitions(NoAtwNative PRIVATE NO_ATW_STANDALONE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_options(NoAtwNative PRIVATE /W3 /permissive- /utf-8 /Zc:__cplusplus)
+target_link_libraries(NoAtwNative PRIVATE minhook mincore)
+
+# Legacy ReShade add-on target (optional).
 add_library(reflex2warp SHARED
     src/main.cpp
     src/camera.cpp
@@ -41,7 +61,7 @@ target_include_directories(reflex2warp PRIVATE
     third_party/imgui
     ${CMAKE_CURRENT_SOURCE_DIR}/../shared
     ${NGX_INCLUDE}
-    ${MINHOOK_DIR}/src)  # hde/hde64.h, MinHook's instruction decoder (far hooks in hooks.cpp)
+    ${MINHOOK_DIR}/src)
 target_compile_definitions(reflex2warp PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_compile_options(reflex2warp PRIVATE /W3 /permissive- /utf-8 /Zc:__cplusplus)
 target_link_libraries(reflex2warp PRIVATE minhook mincore)

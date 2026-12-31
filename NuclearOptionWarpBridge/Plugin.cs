@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.InteropServices;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -13,7 +15,7 @@ using UnityEngine.Rendering.Universal;
 namespace NuclearOptionWarpBridge
 {
     [DefaultExecutionOrder(-9999)]
-    [BepInPlugin("com.nuclearoption.warpbridge", "Nuclear Option Warp Bridge", "0.9.7")]
+    [BepInPlugin("com.nuclearoption.warpbridge", "Nuclear Option Warp Bridge", "0.10.2")]
     public sealed class WarpBridgePlugin : BaseUnityPlugin
     {
         private const float MaxAngularVelRadPerSec = 4.5f;
@@ -26,6 +28,9 @@ namespace NuclearOptionWarpBridge
         private const float CamCutAngleDeg = 45.0f;
 
         private static ManualLogSource _log;
+#if EVAL_HARNESS
+        private static Eval.EvalHarnessController _evalControllerStatic;
+#endif
         private static uint _originEpoch;
         private static Vector3 _lastOriginShift;
         private static bool _originShiftedThisFrame;
@@ -389,6 +394,10 @@ namespace NuclearOptionWarpBridge
                 return;
             }
 
+            // v0.10.2 Phase 3: Auto-load standalone NoAtwNative.dll directly from BepInEx (zero ReShade required).
+            // Automatically yields if legacy ReShade reflex2warp.addon64 is already loaded in the process.
+            TryLoadStandaloneNativeRuntime();
+
             try
             {
                 _harmony = Harmony.CreateAndPatchAll(typeof(FloatingOriginPatch), "com.nuclearoption.warpbridge");
@@ -407,7 +416,100 @@ namespace NuclearOptionWarpBridge
             RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
             RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
             ApplyFrameCap();
-            _log.LogInfo($"Nuclear Option Warp Bridge v0.9.7 (Single-Cull 4-Layer ATW + 3D Cockpit Env + UCAV Isolation) initialized. SHM={NoWarpConstants.SharedMemoryName}, Ring={NoWarpConstants.RingSharedMemoryName} ({NoWarpConstants.RingSlots}x{NoWarpConstants.ExpectedRingSlotSize}B), QPC={_writer.QpcFrequency} Hz, TargetBaseFps={_targetBaseFpsStatic}, HudlessFlipY={_hudlessFlipY.Value}, FpsIndepLook={_fpsIndependentLookStatic}, WarpFlightHud={_warpFlightHud.Value}, ReduceCanopyGlare={_reduceCanopyGlare.Value}, FourLayer={_fourLayerEnabledStatic}, SplitVisorHmd={_splitVisorHmdStatic}, SeparateOwnAircraft={_separateOwnAircraftStatic}, SplitAircraftHud={_splitAircraftHudStatic}.");
+#if EVAL_HARNESS
+            _evalControllerStatic = new Eval.EvalHarnessController(_harmony, _log, _writer.QpcFrequency);
+#endif
+            _log.LogInfo($"Nuclear Option Warp Bridge v0.10.2 (Phase 3: Standalone Zero-ReShade NoAtwNative.dll + O(1) HLSL Layer-1 ATW + Direct Render-Thread Handshake + 4-Layer 3D Cockpit Env) initialized. SHM={NoWarpConstants.SharedMemoryName}, Ring={NoWarpConstants.RingSharedMemoryName} ({NoWarpConstants.RingSlots}x{NoWarpConstants.ExpectedRingSlotSize}B), QPC={_writer.QpcFrequency} Hz, TargetBaseFps={_targetBaseFpsStatic}, HudlessFlipY={_hudlessFlipY.Value}, FpsIndepLook={_fpsIndependentLookStatic}, WarpFlightHud={_warpFlightHud.Value}, ReduceCanopyGlare={_reduceCanopyGlare.Value}, FourLayer={_fourLayerEnabledStatic}, SplitVisorHmd={_splitVisorHmdStatic}, SeparateOwnAircraft={_separateOwnAircraftStatic}, SplitAircraftHud={_splitAircraftHudStatic}.");
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr LoadLibraryW(string lpLibFileName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall, CharSet = CharSet.Unicode)]
+        private delegate int NoAtwInitDelegate(string gameRootDir);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void NoAtwShutdownDelegate();
+
+        private static IntPtr _nativeModuleHandle = IntPtr.Zero;
+        private static NoAtwShutdownDelegate _nativeShutdownFn;
+
+        private void TryLoadStandaloneNativeRuntime()
+        {
+            try
+            {
+                if (GetModuleHandleW("reflex2warp.addon64") != IntPtr.Zero)
+                {
+                    _log.LogInfo("v0.10.2 Native loader: ReShade add-on reflex2warp.addon64 already loaded; running in ReShade compatibility mode.");
+                    return;
+                }
+
+                string gameRoot = Directory.GetParent(Application.dataPath)?.FullName ?? Directory.GetCurrentDirectory();
+                string asmDir = Path.GetDirectoryName(typeof(WarpBridgePlugin).Assembly.Location) ?? string.Empty;
+                string[] candidates =
+                {
+                    Path.Combine(asmDir, "NoAtwNative.dll"),
+                    Path.Combine(gameRoot, "BepInEx", "plugins", "NuclearOptionWarpBridge", "NoAtwNative.dll"),
+                    Path.Combine(gameRoot, "NoAtwNative.dll")
+                };
+
+                string dllPath = null;
+                foreach (string c in candidates)
+                {
+                    if (!string.IsNullOrEmpty(c) && File.Exists(c))
+                    {
+                        dllPath = c;
+                        break;
+                    }
+                }
+
+                if (string.IsNullOrEmpty(dllPath))
+                {
+                    _log.LogWarning("v0.10.2 Native loader: NoAtwNative.dll not found next to NuclearOptionWarpBridge.dll or in game root.");
+                    return;
+                }
+
+                IntPtr mod = GetModuleHandleW("NoAtwNative.dll");
+                if (mod == IntPtr.Zero)
+                {
+                    mod = LoadLibraryW(dllPath);
+                }
+                if (mod == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    _log.LogError($"v0.10.2 Native loader: LoadLibraryW('{dllPath}') failed (Win32 error {err}).");
+                    return;
+                }
+
+                _nativeModuleHandle = mod;
+                IntPtr initPtr = GetProcAddress(mod, "NoAtwInit");
+                IntPtr shutPtr = GetProcAddress(mod, "NoAtwShutdown");
+                if (shutPtr != IntPtr.Zero)
+                    _nativeShutdownFn = (NoAtwShutdownDelegate)Marshal.GetDelegateForFunctionPointer(shutPtr, typeof(NoAtwShutdownDelegate));
+
+                if (initPtr == IntPtr.Zero)
+                {
+                    _log.LogError($"v0.10.2 Native loader: NoAtwInit export missing in '{dllPath}'.");
+                    return;
+                }
+
+                var initFn = (NoAtwInitDelegate)Marshal.GetDelegateForFunctionPointer(initPtr, typeof(NoAtwInitDelegate));
+                int ok = initFn(gameRoot);
+                if (ok != 0)
+                    _log.LogInfo($"v0.10.2 Standalone native ATW runtime initialized: '{dllPath}' (zero ReShade, zero DLSS/NGX).");
+                else
+                    _log.LogWarning($"v0.10.2 NoAtwInit returned 0 for '{dllPath}' — check NoAtwNative.log in game folder.");
+            }
+            catch (Exception ex)
+            {
+                _log.LogError($"v0.10.2 Native loader exception: {ex}");
+            }
         }
 
         private static Func<TTarget, TField> CreateFieldGetter<TTarget, TField>(FieldInfo field) where TTarget : class
@@ -688,6 +790,9 @@ namespace NuclearOptionWarpBridge
                 _settingsUi.Update(_inPlaneCockpitStatic, paused);
                 _settingsUiOpenStatic = _settingsUi.IsOpen;
             }
+#if EVAL_HARNESS
+            _evalControllerStatic?.OnUpdate(_inPlaneCockpitStatic);
+#endif
         }
 
         private void OnGUI()
@@ -730,6 +835,12 @@ namespace NuclearOptionWarpBridge
 
         private void OnDestroy()
         {
+            try
+            {
+                _nativeShutdownFn?.Invoke();
+                _nativeShutdownFn = null;
+            }
+            catch { }
             _inPlaneCockpitStatic = false;
             _settingsUiOpenStatic = false;
             if (_settingsUi != null)
@@ -831,6 +942,10 @@ namespace NuclearOptionWarpBridge
                 _writer.Dispose();
                 _writer = null;
             }
+#if EVAL_HARNESS
+            _evalControllerStatic?.Dispose();
+            _evalControllerStatic = null;
+#endif
         }
 
         private void OnEndCameraRendering(ScriptableRenderContext context, Camera camera)
@@ -839,6 +954,16 @@ namespace NuclearOptionWarpBridge
             {
                 EndOwnAircraftIsolation();
             }
+#if EVAL_HARNESS
+            uint endFrame = unchecked((uint)Time.frameCount);
+            _evalControllerStatic?.OnEndCameraRendering(
+                camera,
+                _inPlaneCockpitStatic,
+                _preHudPassStatic?.GetRtForFrame(endFrame),
+                _worldPostPassStatic?.GetRtForFrame(endFrame),
+                _postWorldHudPassStatic?.GetRtForFrame(endFrame),
+                _hudlessPassStatic?.GetRtForFrame(endFrame));
+#endif
         }
 
         private unsafe void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
@@ -871,6 +996,9 @@ namespace NuclearOptionWarpBridge
             Camera mainCam = csm.mainCamera;
             if (mainCam == null || camera != mainCam)
                 return;
+#if EVAL_HARNESS
+            _evalControllerStatic?.OnBeginMainCamera(mainCam, _lastInputSampleQpcStatic, _inPlaneCockpitStatic);
+#endif
 
             int camModeInt = (int)CameraStateManager.cameraMode;
             if (!EvaluateInLiveCockpit(csm, out Component followAc, out Rigidbody rb, out bool isMechanicalPilot))
@@ -1305,6 +1433,41 @@ namespace NuclearOptionWarpBridge
                 ringSlot.WorldDepthTexPtr = 0UL;
             }
             _writer.WriteRingSlot(ref ringSlot);
+#if EVAL_HARNESS
+            if (_evalControllerStatic != null)
+            {
+                Eval.NoAtwV097ExtV1 v097Ext = default;
+                v097Ext.AircraftRot[0] = aircraftRot.x;
+                v097Ext.AircraftRot[1] = aircraftRot.y;
+                v097Ext.AircraftRot[2] = aircraftRot.z;
+                v097Ext.AircraftRot[3] = aircraftRot.w;
+                v097Ext.CamRot[0] = camRotNorm.x;
+                v097Ext.CamRot[1] = camRotNorm.y;
+                v097Ext.CamRot[2] = camRotNorm.z;
+                v097Ext.CamRot[3] = camRotNorm.w;
+                v097Ext.HeadLocalPos[0] = headLocalPos.x;
+                v097Ext.HeadLocalPos[1] = headLocalPos.y;
+                v097Ext.HeadLocalPos[2] = headLocalPos.z;
+                v097Ext.HasHeadLocal = hasHeadLocal ? 1u : 0u;
+                v097Ext.HeadPanDeg = headPan;
+                v097Ext.HeadTiltDeg = headTilt;
+                v097Ext.CockpitNear = cpNear;
+                v097Ext.CockpitFar = cpFar;
+                v097Ext.FovDeg = mainCam.fieldOfView;
+                v097Ext.Aspect = mainCam.aspect;
+                uint vf = 0u;
+                if (mouseLookActive) vf |= 1u << 0;
+                if (headMoving) vf |= 1u << 1;
+                if ((flags & NoWarpConstants.FlagTrackIr) != 0) vf |= 1u << 2;
+                if (_fourLayerEnabledStatic) vf |= 1u << 4;
+                v097Ext.V097Flags = vf;
+                v097Ext.OriginEpoch = originEpoch;
+                v097Ext.CamPos[0] = pos.x;
+                v097Ext.CamPos[1] = pos.y;
+                v097Ext.CamPos[2] = pos.z;
+                _evalControllerStatic.SetV097FrameMeta(in v097Ext);
+            }
+#endif
 
             _writer.Write(ref pkt);
             _lastPublishedFrame = Time.frameCount;
@@ -2618,6 +2781,9 @@ namespace NuclearOptionWarpBridge
                 _originEpoch++;
                 _lastOriginShift = shiftBy;
                 _originShiftedThisFrame = true;
+#if EVAL_HARNESS
+                _evalControllerStatic?.OnOriginShifted(shiftBy);
+#endif
             }
         }
 
@@ -2773,6 +2939,12 @@ namespace NuclearOptionWarpBridge
                     }
                 }
 
+#if EVAL_HARNESS
+                {
+                    uint evalFrame = unchecked((uint)Time.frameCount);
+                    _evalControllerStatic?.OnAddRenderPasses(__instance, ref renderingData, _mainCamStatic, _cockpitCamStatic, _worldDepthPassStatic?.GetRtForFrame(evalFrame), _cockpitMaskPassStatic?.GetRtForFrame(evalFrame));
+                }
+#endif
                 if (!renderingData.cameraData.resolveFinalTarget)
                     return;
 

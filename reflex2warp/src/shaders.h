@@ -114,6 +114,19 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )hlsl";
 
+// v0.10.0: Clears half-res R32_UINT target-space depth seed buffer to 0x3F800000u (1.0f = sky).
+constexpr const char* kClearSeedDepth = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; uint value; uint pad; };
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= size.x || id.y >= size.y) return;
+    dst[id.xy] = value;
+}
+)hlsl";
+
 // Fills a texture with one value (the warp's depth when the game's cannot be used: the far plane).
 constexpr const char* kFill = R2W_CS_RS R"hlsl(
 cbuffer Params : register(b0) { uint2 size; float value; uint unused; };
@@ -1731,7 +1744,353 @@ float4 ps_main(V i) : SV_Target
 }
 )hlsl";
 
+// v0.10.0 Phase 1: Owned vendor-agnostic HLSL Layer-1 6-DoF depth-guided warper (replaces NVIDIA Latewarp).
+// O(1)-in-airspeed 2-pass architecture matching NVIDIA Latewarp's computational cost (~0.20-0.28 ms at 2560x1600):
+//   Pass 5a (kLayer1Seed, half-res): forward-projects 2x2 min source depth into target-space R32_UINT Z-buffer
+//            via InterlockedMin (zero sky writes, zero raymarching, O(1) independent of aircraft speed).
+//   Pass 5b (kLayer1Warp, full-res): reads 2x2 min target depth seed, takes 1-tap bilinear on pure sky, or
+//            2-tap exact inverse fixed-point refinement locked onto the front-most surface + background-preferring
+//            disocclusion fallback + 5-tap clamped Catmull-Rom.
+#define R2W_CS_SEED_RS                                                                                         \
+    "#define RS \"RootConstants(num32BitConstants=8, b0), CBV(b1, flags = DATA_VOLATILE), "                    \
+    "DescriptorTable(SRV(t0, numDescriptors=1)), DescriptorTable(UAV(u0, numDescriptors=1)), "                 \
+    "StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, "                      \
+    "addressV=TEXTURE_ADDRESS_CLAMP)\"\n"
+
+#define R2W_CS_WARP_RS                                                                                         \
+    "#define RS \"RootConstants(num32BitConstants=8, b0), CBV(b1, flags = DATA_VOLATILE), "                    \
+    "DescriptorTable(SRV(t0, numDescriptors=5)), DescriptorTable(UAV(u0, numDescriptors=1)), "                 \
+    "StaticSampler(s0, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, "               \
+    "addressV=TEXTURE_ADDRESS_CLAMP), "                                                                        \
+    "StaticSampler(s1, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, "                      \
+    "addressV=TEXTURE_ADDRESS_CLAMP)\"\n"
+
+constexpr const char* kLayer1Seed = R2W_CS_SEED_RS R"hlsl(
+cbuffer Params : register(b0) {
+    uint2 full_size;
+    float z_min_world;
+    uint flags;
+    uint2 seed_size;
+    uint2 pad;
+};
+cbuffer Cameras : register(b1) {
+    row_major float4x4 to_drawn;
+    row_major float4x4 from_drawn;
+};
+Texture2D<float>  src_depth : register(t0);
+RWTexture2D<uint> dst_seed  : register(u0);
+SamplerState s_point : register(s0);
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= seed_size)) return;
+    if ((flags & 4u) == 0u) return;
+
+    // Uniform pure-rotation early-out (0 memory traffic when parked / eye == 0)
+    const float2 fsize = float2(full_size);
+    const float4 cf0 = mul(float4(0.5, 0.5, 0.99999, 1.0), to_drawn);
+    const float4 cn0 = mul(float4(0.5, 0.5, clamp(z_min_world, 0.05, 0.999), 1.0), to_drawn);
+    if (cf0.w > 1e-5 && cn0.w > 1e-5) {
+        const float2 dpx = ((cn0.xy / cn0.w) - (cf0.xy / cf0.w)) * 0.5 * fsize;
+        if (dot(dpx, dpx) < 0.04) return;
+    }
+
+    const float2 fseed = float2(seed_size);
+    const float2 uv_src = (float2(id.xy) + 0.5) / fseed;
+    const float4 d4 = src_depth.GatherRed(s_point, uv_src);
+    const float d = min(min(d4.x, d4.y), min(d4.z, d4.w));
+    if (d >= 0.99995) return;  // Sky: leave cleared at 1.0f with zero atomic writes
+
+    const float2 ndc_src = uv_src * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float4 pt = mul(float4(ndc_src, d, 1.0), from_drawn);
+    if (pt.w <= 1e-5) return;
+
+    const float2 uv_tgt = (pt.xy / pt.w) * float2(0.5, -0.5) + 0.5;
+    if (any(uv_tgt < 0.0) || any(uv_tgt >= 1.0)) return;
+
+    const uint2 q = min(uint2(uv_tgt * fseed), seed_size - 1u);
+    const uint zt_u = asuint(saturate(pt.z / pt.w));
+    InterlockedMin(dst_seed[q], zt_u);
+}
+)hlsl";
+
+constexpr const char* kLayer1Warp = R2W_CS_WARP_RS R"hlsl(
+cbuffer Params : register(b0) {
+    uint2 size;
+    float z_min_world;
+    uint flags;          // bit0=has_ui, bit1=has_mask, bit2=use_depth, bit3=has_seed
+    uint2 seed_size;
+    uint2 pad;
+};
+cbuffer Cameras : register(b1) {
+    row_major float4x4 to_drawn;
+    row_major float4x4 from_drawn;
+};
+Texture2D<float4> src_color : register(t0);
+Texture2D<float>  src_depth : register(t1);
+Texture2D<float4> src_ui    : register(t2);
+Texture2D<float>  src_mask  : register(t3);
+Texture2D<uint>   src_seed  : register(t4);
+RWTexture2D<float4> dst_out : register(u0);
+SamplerState s_linear : register(s0);
+SamplerState s_point  : register(s1);
+
+bool clip_ineq(float a, float b, inout float t0, inout float t1)
+{
+    if (abs(b) < 1e-8) return a >= 0.0;
+    const float r = -a / b;
+    if (b > 0.0) t0 = max(t0, r);
+    else         t1 = min(t1, r);
+    return t0 <= t1;
+}
+
+float3 sample_sharp_clamped(float2 uv, float2 fsize, int2 hi)
+{
+    const float2 inv_size = 1.0 / fsize;
+    const float2 tex_pos = uv * fsize - 0.5;
+    const float2 fl = floor(tex_pos);
+    const float2 f = tex_pos - fl;
+    if (max(abs(f.x), abs(f.y)) < 1e-3) {
+        const int2 p = clamp(int2(fl), int2(0, 0), hi);
+        return src_color.Load(int3(p, 0)).rgb;
+    }
+
+    const float2 tc1 = fl + 0.5;
+    const float2 f2 = f * f;
+    const float2 f3 = f2 * f;
+    const float2 w0 = f2 - 0.5 * (f3 + f);
+    const float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    const float2 w3 = 0.5 * (f3 - f2);
+    const float2 w2 = 1.0 - w0 - w1 - w3;
+
+    const float2 s0 = w0;
+    const float2 s1 = w1 + w2;
+    const float2 s2 = w3;
+
+    const float2 t0 = clamp((tc1 - 1.0) * inv_size, 0.5 * inv_size, 1.0 - 0.5 * inv_size);
+    const float2 t1 = clamp((tc1 + w2 / max(s1, 1e-5)) * inv_size, 0.5 * inv_size, 1.0 - 0.5 * inv_size);
+    const float2 t2 = clamp((tc1 + 2.0) * inv_size, 0.5 * inv_size, 1.0 - 0.5 * inv_size);
+
+    const float w_top = s1.x * s0.y;
+    const float w_lft = s0.x * s1.y;
+    const float w_ctr = s1.x * s1.y;
+    const float w_rgt = s2.x * s1.y;
+    const float w_bot = s1.x * s2.y;
+    const float w_sum = w_top + w_lft + w_ctr + w_rgt + w_bot;
+
+    const float3 c_top = src_color.SampleLevel(s_linear, float2(t1.x, t0.y), 0).rgb;
+    const float3 c_lft = src_color.SampleLevel(s_linear, float2(t0.x, t1.y), 0).rgb;
+    const float3 c_ctr = src_color.SampleLevel(s_linear, float2(t1.x, t1.y), 0).rgb;
+    const float3 c_rgt = src_color.SampleLevel(s_linear, float2(t2.x, t1.y), 0).rgb;
+    const float3 c_bot = src_color.SampleLevel(s_linear, float2(t1.x, t2.y), 0).rgb;
+
+    float3 cr = (c_top * w_top + c_lft * w_lft + c_ctr * w_ctr + c_rgt * w_rgt + c_bot * w_bot) / max(w_sum, 1e-5);
+    const float3 c_min = min(c_ctr, min(min(c_top, c_bot), min(c_lft, c_rgt)));
+    const float3 c_max = max(c_ctr, max(max(c_top, c_bot), max(c_lft, c_rgt)));
+    return clamp(cr, c_min, c_max);
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= size)) return;
+    const float2 fsize = float2(size);
+    const int2 hi = int2(size) - 1;
+
+    // Optional legacy no-warp mask (only active in non-4-layer / in-band mode)
+    [branch] if ((flags & 2u) != 0u && src_mask.Load(int3(id.xy, 0)) >= 0.5) {
+        float3 col = src_color.Load(int3(id.xy, 0)).rgb;
+        if ((flags & 1u) != 0u) {
+            const float4 u = src_ui.Load(int3(id.xy, 0));
+            col = saturate(u.rgb + (1.0 - u.a) * col);
+        }
+        dst_out[id.xy] = float4(col, 1.0);
+        return;
+    }
+
+    const float2 uv_scr = (float2(id.xy) + 0.5) / fsize;
+    const float2 ndc = uv_scr * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    const float z_far = 0.99999;
+
+    const float4 c_far = mul(float4(ndc, z_far, 1.0), to_drawn);
+    if (c_far.w <= 1e-5) {
+        dst_out[id.xy] = float4(src_color.Load(int3(id.xy, 0)).rgb, 1.0);
+        return;
+    }
+
+    const float2 uv_far = (c_far.xy / c_far.w) * float2(0.5, -0.5) + 0.5;
+    float2 best_uv = uv_far;
+    bool is_sky = false;
+
+    [branch] if ((flags & 4u) != 0u) {
+        const float z_near = clamp(z_min_world, 0.05, 0.999);
+        const float4 c_near_raw = mul(float4(ndc, z_near, 1.0), to_drawn);
+        const float4 dc = c_near_raw - c_far;
+        float t_max = 1.0;
+        const float w_min = max(0.05, 0.05 * c_far.w);
+        if (c_near_raw.w < w_min && dc.w < -1e-6) {
+            t_max = saturate((w_min - c_far.w) / dc.w);
+        }
+        const float4 c_near = c_far + t_max * dc;
+        const float2 uv_near = (c_near.xy / max(c_near.w, 1e-5)) * float2(0.5, -0.5) + 0.5;
+        const float ray_px = length((uv_near - uv_far) * fsize);
+
+        [branch] if (ray_px >= 0.25) {
+            float z_seed = z_far;
+            [branch] if ((flags & 8u) != 0u && all(seed_size > 0u)) {
+                // 2x2 min lookup on half-res forward-splatted target depth (closes any 1-texel stretch gaps
+                // and guarantees seeding on the front-most foreground occluder in O(1) time).
+                const uint4 s4 = src_seed.GatherRed(s_point, uv_scr);
+                const uint s_min = min(min(s4.x, s4.y), min(s4.z, s4.w));
+                z_seed = asfloat(s_min);
+            }
+
+            [branch] if (z_seed >= 0.99995 && (flags & 8u) != 0u) {
+                // Pure sky: zero foreground geometry landed anywhere within 4x4 full-res pixels!
+                // Verify 1 tap at uv_far (handles any out-of-frame border sky cleanly).
+                if (all(uv_far >= 0.0) && all(uv_far <= 1.0)) {
+                    const float ds0 = src_depth.SampleLevel(s_point, uv_far, 0);
+                    if (ds0 >= 0.9999) {
+                        is_sky = true;
+                        best_uv = uv_far;
+                    } else {
+                        // Rare border/disocclusion case where uv_far hit foreground: refine once from ds0
+                        const float4 p0 = mul(float4(c_far.xy / c_far.w, ds0, 1.0), from_drawn);
+                        if (p0.w > 1e-5) {
+                            const float4 c1 = mul(float4(ndc, saturate(p0.z / p0.w), 1.0), to_drawn);
+                            if (c1.w > 1e-5) {
+                                const float2 uv1 = (c1.xy / c1.w) * float2(0.5, -0.5) + 0.5;
+                                if (all(uv1 >= 0.0) && all(uv1 <= 1.0)) best_uv = uv1;
+                            }
+                        }
+                    }
+                }
+            } else {
+                // O(1) Guided Inverse Refinement: 2 fixed-point iterations seeded at front-most z_seed
+                float best_err = 1e6;
+                float best_zt = z_far;
+                float z_cur = z_seed;
+                [unroll] for (int it = 0; it < 3; ++it) {
+                    const float4 cs = mul(float4(ndc, z_cur, 1.0), to_drawn);
+                    if (cs.w <= 1e-5) break;
+                    const float2 ns = cs.xy / cs.w;
+                    const float2 uvs = ns * float2(0.5, -0.5) + 0.5;
+                    if (any(uvs < 0.0) || any(uvs > 1.0)) break;
+                    const float ds = src_depth.SampleLevel(s_point, uvs, 0);
+                    if (ds >= 0.99995) {
+                        // Seed came from a nearby silhouette neighbor; this exact pixel is actually sky!
+                        if (best_err > 1.0) {
+                            best_err = 0.0;
+                            best_zt = z_far;
+                            best_uv = uv_far;
+                            is_sky = true;
+                        }
+                        break;
+                    }
+                    const float4 pt = mul(float4(ns, ds, 1.0), from_drawn);
+                    if (pt.w <= 1e-5) break;
+                    const float zt = saturate(pt.z / pt.w);
+                    const float err = length((pt.xy / pt.w - ndc) * 0.5 * fsize);
+                    if (err < best_err) {
+                        best_err = err;
+                        best_zt = zt;
+                        best_uv = uvs;
+                    }
+                    z_cur = zt;
+                    if (err < 0.05) break;
+                }
+
+                // If seeded refinement did not lock onto a surface (disoccluded strip behind foreground silhouette
+                // or pixel just outside a foreground edge), check background at z_far and fallback to farthest depth.
+                [branch] if (best_err > 1.75) {
+                    is_sky = false;
+                    if (all(uv_far >= 0.0) && all(uv_far <= 1.0)) {
+                        const float dsf = src_depth.SampleLevel(s_point, uv_far, 0);
+                        if (dsf >= 0.99995) {
+                            best_err = 0.0;
+                            best_uv = uv_far;
+                            is_sky = true;
+                        } else {
+                            const float4 pf = mul(float4(c_far.xy / c_far.w, dsf, 1.0), from_drawn);
+                            if (pf.w > 1e-5) {
+                                const float ztf = saturate(pf.z / pf.w);
+                                const float4 cf2 = mul(float4(ndc, ztf, 1.0), to_drawn);
+                                if (cf2.w > 1e-5) {
+                                    const float2 nf2 = cf2.xy / cf2.w;
+                                    const float2 uvf2 = nf2 * float2(0.5, -0.5) + 0.5;
+                                    if (all(uvf2 >= 0.0) && all(uvf2 <= 1.0)) {
+                                        const float dsf2 = src_depth.SampleLevel(s_point, uvf2, 0);
+                                        const float4 pf2 = mul(float4(nf2, dsf2, 1.0), from_drawn);
+                                        if (pf2.w > 1e-5) {
+                                            const float errf = length((pf2.xy / pf2.w - ndc) * 0.5 * fsize);
+                                            if (errf < best_err) {
+                                                best_err = errf;
+                                                best_uv = uvf2;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Disocclusion guard (<0.3% of pixels): prefer farthest background depth along clipped ray
+                    [branch] if (best_err > 2.0) {
+                        float t_lo = 0.0;
+                        float t_hi = t_max;
+                        bool vis = true;
+                        vis = vis && clip_ineq(c_far.w + c_far.x, dc.w + dc.x, t_lo, t_hi);
+                        vis = vis && clip_ineq(c_far.w - c_far.x, dc.w - dc.x, t_lo, t_hi);
+                        vis = vis && clip_ineq(c_far.w + c_far.y, dc.w + dc.y, t_lo, t_hi);
+                        vis = vis && clip_ineq(c_far.w - c_far.y, dc.w - dc.y, t_lo, t_hi);
+                        if (vis && t_lo <= t_hi) {
+                            float max_d = -1.0;
+                            float2 bg_uv = uv_far;
+                            [unroll] for (int di = 0; di <= 4; ++di) {
+                                const float td = lerp(t_lo, t_hi, float(di) * 0.25);
+                                const float4 cd = c_far + td * dc;
+                                const float2 uvd = (cd.xy / cd.w) * float2(0.5, -0.5) + 0.5;
+                                const float dd = src_depth.SampleLevel(s_point, uvd, 0);
+                                if (dd > max_d) {
+                                    max_d = dd;
+                                    bg_uv = uvd;
+                                }
+                            }
+                            if (max_d > 0.0) {
+                                const float4 cb = mul(float4(ndc, saturate(max_d), 1.0), to_drawn);
+                                if (cb.w > 1e-5) {
+                                    const float2 uvb = (cb.xy / cb.w) * float2(0.5, -0.5) + 0.5;
+                                    best_uv = (all(uvb >= 0.0) && all(uvb <= 1.0)) ? uvb : bg_uv;
+                                } else {
+                                    best_uv = bg_uv;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const float2 uv_clamped = clamp(best_uv, 0.5 / fsize, 1.0 - 0.5 / fsize);
+    float3 out_col = is_sky
+        ? src_color.SampleLevel(s_linear, uv_clamped, 0).rgb
+        : sample_sharp_clamped(uv_clamped, fsize, hi);
+
+    [branch] if ((flags & 1u) != 0u) {
+        const float4 u = src_ui.Load(int3(id.xy, 0));
+        out_col = saturate(u.rgb + (1.0 - u.a) * out_col);
+    }
+    dst_out[id.xy] = float4(out_col, 1.0);
+}
+)hlsl";
+
 #undef R2W_CS_RS
 #undef R2W_CS_RS_5SRV
+#undef R2W_CS_SEED_RS
+#undef R2W_CS_WARP_RS
 
 }  // namespace r2w::shaders

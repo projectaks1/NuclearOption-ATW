@@ -1,6 +1,8 @@
 #include "settings.h"
 #include "common.h"
+#ifndef NO_ATW_STANDALONE
 #include "rs.h"
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -63,6 +65,7 @@ void each(Settings& s, F&& f) {
     f("WeaponMask", s.weapon_mask);
     f("WeaponDepth", s.weapon_depth);
     f("FrameGenerationSupport", s.fg_support);
+    f("WarpEngine", s.warp_engine);
     f("CleanWarp", s.clean_warp);
     f("EdgeBlur", s.edge_blur);
     f("NearExclusion", s.near_exclude);
@@ -76,9 +79,18 @@ void each(Settings& s, F&& f) {
     f("NoBridgeMaxShiftMeters", s.no_bridge_max_shift_m);
 }
 
-// Reflex2Warp.ini next to the add-on's file (the game's folder; see module_folder).
+// Reflex2Warp.ini: in standalone BepInEx mode (NoAtwNative.dll inside BepInEx\plugins\), store in the game root
+// folder so AtwSettingsUi.cs and NoAtwNative.dll always share the exact same Reflex2Warp.ini.
 const std::wstring& ini_path() {
+#ifdef NO_ATW_STANDALONE
+    static const std::wstring path = []() -> std::wstring {
+        const std::wstring root = module_folder(nullptr);
+        if (!root.empty()) return root + L"Reflex2Warp.ini";
+        return module_folder(self_module()) + L"Reflex2Warp.ini";
+    }();
+#else
     static const std::wstring path = module_folder(self_module()) + L"Reflex2Warp.ini";
+#endif
     return path;
 }
 
@@ -117,11 +129,13 @@ void load_settings() {
         }
         return;
     }
+#ifndef NO_ATW_STANDALONE
     // Earlier versions kept the settings in ReShade.ini.
     each(g_settings, [](const char* key, auto& value) {
         auto v = value;
         if (reshade::get_config_value(nullptr, kSection, key, v)) value = v;
     });
+#endif
     g_settings_gen.fetch_add(1, std::memory_order_relaxed);
 }
 

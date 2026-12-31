@@ -144,6 +144,9 @@ static_assert(offsetof(NoWarpFrameSlotV1, worldDepthTexPtr) == 136, "slot worldD
 #define NO_WARP_ST_FOUR_LAYER     (1u << 7)
 #define NO_WARP_ST_CLEAN_WARP     (1u << 8)
 #define NO_WARP_ST_RTSS_FALLBACK  (1u << 9)
+#define NO_WARP_ST_CUSTOM_WARP    (1u << 10)  // v0.10.0: Owned O(1) Custom HLSL Layer-1 warper active (no Latewarp)
+#define NO_WARP_ST_RENDER_HANDSHAKE (1u << 11) // v0.10.0: Deterministic Unity render-thread frame-ID handshake active
+#define NO_WARP_ST_STANDALONE_HOST (1u << 12) // v0.10.2: Standalone BepInEx NoAtwNative.dll host (zero ReShade)
 
 #pragma pack(push, 1)
 struct NoWarpStatusV1 {

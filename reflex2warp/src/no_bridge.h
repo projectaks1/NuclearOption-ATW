@@ -194,6 +194,13 @@ bool read(NoWarpTelemetryV1& out, double max_age_ms = 1000.0);
 // V6.2: Lock-free O(1) lookup of a specific Unity Time.frameCount in the 16-slot ring buffer.
 bool find_frame(uint32_t frame_index, FrameRecord& out);
 
+// v0.10.0 Phase 2: Deterministic render-thread frame-ID handshake (invoked by Unity CommandBuffer.IssuePluginEventAndData)
+// + ring-buffer newest-frame fallback so ATW pairs exact frames with ZERO Streamline / DLSS / Reflex markers.
+void note_render_event(uint32_t frame_index, int64_t qpc);
+bool latest_render_frame(uint32_t& out_frame_index, int64_t& out_qpc);
+bool has_recent_render_event(double max_age_ms = 500.0);
+bool find_latest_frame(FrameRecord& out);
+
 // Captures a ready-to-extrapolate Snapshot in the rendered camera's local basis.
 Snapshot capture_snapshot();
 
@@ -203,8 +210,8 @@ Snapshot capture_snapshot();
 bool extrapolate(const Snapshot& snap, int64_t target_qpc, int64_t ref_qpc, float latency_lead,
                  float max_angle_rad, bool allow_translate, float out_rot_vec[3], float out_eye[3]);
 
-// Builds a camera::FrameCam from the latest valid telemetry for Reflex2Warp's camera history.
-bool evaluate_frame_cam(uint64_t present, camera::FrameCam& out);
+// Builds a camera::FrameCam from the latest valid telemetry (optionally bound to a specific Unity Time.frameCount).
+bool evaluate_frame_cam(uint64_t present, camera::FrameCam& out, uint32_t frame_index = 0, bool from_ngx = true);
 
 // Tracks the URP AfterRendering HUD-less ID3D12Resource* published by NuclearOptionWarpBridge.
 uint64_t hudless_ptr();

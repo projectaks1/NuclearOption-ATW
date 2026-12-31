@@ -625,7 +625,95 @@ int main() {
     }
     std::printf("[PASS] V7.1 closed-loop 6-DoF 120 Hz varFPS + 82ms hitch + bank + ground + Free Look + TrackIR sim passed!\n");
 
+    // 11. v0.10.0 Phase 2: Standalone DLSS-free render-thread frame handshake + find_latest_frame + evaluate_frame_cam
+    {
+        static_assert(sizeof(NoWarpStatusV1) == 512, "NoWarpStatusV1 size must be 512");
+        static_assert(NO_WARP_ST_CUSTOM_WARP == (1u << 10), "NO_WARP_ST_CUSTOM_WARP bit");
+        static_assert(NO_WARP_ST_RENDER_HANDSHAKE == (1u << 11), "NO_WARP_ST_RENDER_HANDSHAKE bit");
+
+        // Fresh telemetry snapshot with valid even seqlock and near/far clip planes
+        LARGE_INTEGER fresh_now{};
+        QueryPerformanceCounter(&fresh_now);
+        tx.flags = NO_WARP_FLAG_ACTIVE | NO_WARP_FLAG_COCKPIT | NO_WARP_FLAG_HAS_RB | NO_WARP_FLAG_HAS_VEL;
+        tx.qpcTimestamp = fresh_now.QuadPart;
+        tx.qpcFrequency = freq.QuadPart;
+        tx.frameIndex = 4102;
+        tx.fovDeg = 75.0f;
+        tx.aspect = 1.6f;
+        tx.nearClip = 0.25f;
+        tx.farClip = 20000.0f;
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(dst), 11);
+        std::memcpy(dst + 4, reinterpret_cast<const uint8_t*>(&tx) + 4, sizeof(tx) - 4);
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(dst), 12);
+
+        // Populate two ring slots and verify find_latest_frame picks the highest renderQpc
+        std::memset(ringView, 0, NO_WARP_RING_SLOTS * sizeof(NoWarpFrameSlotV1));
+        NoWarpFrameSlotV1 older{}, newer{};
+        older.frameIndex = 4101;
+        older.renderQpc = fresh_now.QuadPart - (freq.QuadPart * 16) / 1000;
+        older.inputQpc = older.renderQpc - (freq.QuadPart * 4) / 1000;
+        older.flags = NO_WARP_FLAG_ACTIVE | NO_WARP_FLAG_COCKPIT;
+        older.aircraftRot[3] = 1.0f;
+        older.camRot[3] = 1.0f;
+        older.originEpoch = 9;
+        older.camPos[0] = 1.0f; older.camPos[1] = 2.0f; older.camPos[2] = 3.0f;
+
+        newer.frameIndex = 4102;
+        newer.renderQpc = fresh_now.QuadPart - (freq.QuadPart * 2) / 1000;
+        newer.inputQpc = newer.renderQpc - (freq.QuadPart * 3) / 1000;
+        newer.flags = NO_WARP_FLAG_ACTIVE | NO_WARP_FLAG_COCKPIT;
+        newer.aircraftRot[3] = 1.0f;
+        newer.camRot[3] = 1.0f;
+        newer.originEpoch = 9;
+        newer.camPos[0] = 44.5f; newer.camPos[1] = 120.0f; newer.camPos[2] = -88.25f;
+
+        write_ring_slot(older, 2);
+        write_ring_slot(newer, 4);
+
+        r2w::no_bridge::FrameRecord latest_fr{};
+        assert(r2w::no_bridge::find_latest_frame(latest_fr));
+        assert(latest_fr.valid && latest_fr.frame_index == 4102 && latest_fr.render_qpc == newer.renderQpc);
+        assert(latest_fr.has_cam_pos && approx(latest_fr.cam_pos[0], 44.5f) && approx(latest_fr.cam_pos[2], -88.25f));
+
+        // Render-thread handshake note_render_event -> latest_render_frame / has_recent_render_event
+        uint32_t ev_idx = 0;
+        int64_t ev_qpc = 0;
+        assert(!r2w::no_bridge::latest_render_frame(ev_idx, ev_qpc));
+        assert(!r2w::no_bridge::has_recent_render_event(500.0));
+
+        r2w::no_bridge::note_render_event(4102, fresh_now.QuadPart);
+        assert(r2w::no_bridge::latest_render_frame(ev_idx, ev_qpc));
+        assert(ev_idx == 4102 && ev_qpc == fresh_now.QuadPart);
+        assert(r2w::no_bridge::has_recent_render_event(500.0));
+
+        // Synthesize standalone FrameCam without Streamline/NGX (from_ngx = false)
+        r2w::camera::FrameCam fc{};
+        assert(r2w::no_bridge::evaluate_frame_cam(99, fc, ev_idx, /*from_ngx=*/false));
+        assert(fc.valid && fc.present == 99);
+        assert(fc.has_index && fc.index == 4102);
+        assert(!fc.ngx);
+        assert(fc.depth_ok && fc.inverted == 1 && approx(fc.near_dist, 0.25f, 1e-5f));
+        const float expected_lin_a = -0.25f / (20000.0f - 0.25f);
+        const float expected_lin_b = (0.25f * 20000.0f) / (20000.0f - 0.25f);
+        assert(approx(fc.lin_a, expected_lin_a, 1e-7f));
+        assert(approx(fc.lin_b, expected_lin_b, 1e-5f));
+        // Sanity-check linearized view depth w = |lin_b / (d - lin_a)| at d=1 (near) and d=0 (far)
+        assert(approx(std::fabs(fc.lin_b / (1.0f - fc.lin_a)), 0.25f, 1e-4f));
+        assert(approx(std::fabs(fc.lin_b / (0.0f - fc.lin_a)), 20000.0f, 1e-1f));
+        constexpr float kD2R = 3.14159265358979f / 180.0f;
+        assert(approx(fc.vfov, 75.0f * kD2R, 1e-4f));
+        assert(fc.position_ok && approx(fc.pos[0], 44.5f) && approx(fc.pos[1], 120.0f) && approx(fc.pos[2], -88.25f));
+        assert(fc.qpc == newer.renderQpc);
+    }
+    std::printf("[PASS] Phase 2 standalone render-event handshake + find_latest_frame + FrameCam synthesis exact.\n");
+
     r2w::no_bridge::shutdown();
+    {
+        uint32_t ev_idx = 0;
+        int64_t ev_qpc = 0;
+        assert(!r2w::no_bridge::latest_render_frame(ev_idx, ev_qpc));
+        assert(!r2w::no_bridge::has_recent_render_event(500.0));
+    }
     UnmapViewOfFile(ringView);
     CloseHandle(hRing);
     UnmapViewOfFile(view);

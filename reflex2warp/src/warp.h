@@ -17,9 +17,13 @@
 #include "common.h"
 #include <atomic>
 #include <cstdint>
+#include <dxgi1_4.h>
 
+struct ID3D12CommandQueue;
+struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
+#ifndef NO_ATW_STANDALONE
 namespace reshade::api {
 struct command_queue;
 struct command_list;
@@ -27,6 +31,7 @@ struct swapchain;
 struct device;
 struct effect_runtime;
 }  // namespace reshade::api
+#endif
 
 namespace r2w {
 
@@ -169,6 +174,7 @@ struct WarpStatus {
 
 class Warp {
 public:
+#ifndef NO_ATW_STANDALONE
     // ReShade events.
     void on_init_swapchain(reshade::api::swapchain* swapchain);
     void on_destroy_swapchain(reshade::api::swapchain* swapchain);
@@ -177,6 +183,14 @@ public:
     void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain);
     // After ReShade drew its effects and overlay into the back buffer (own presentation captures here).
     void on_reshade_present(reshade::api::effect_runtime* runtime);
+#endif
+    // v0.10.2 Phase 3: Standalone native D3D12 host events (zero ReShade).
+    void on_destroy_swapchain_native();
+    void on_destroy_device_native(ID3D12Device* device);
+    void on_present_native(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* bb,
+                           HWND hwnd, DXGI_COLOR_SPACE_TYPE space);
+    void shutdown_native();
+    static bool is_own_command_thread();
 
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
     void on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,

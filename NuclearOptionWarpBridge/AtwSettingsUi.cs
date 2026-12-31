@@ -139,6 +139,7 @@ namespace NuclearOptionWarpBridge
 
         // Disk file health checks (cached once on open / every 5 s)
         private float _nextDiskCheckTime;
+        private bool _diskHasNativeDll;
         private bool _diskHasAddon;
         private bool _diskHasInputHelper;
         private bool _diskHasLatewarpDll;
@@ -507,7 +508,7 @@ namespace NuclearOptionWarpBridge
             GUI.Box(r, GUIContent.none, _bannerOkStyle);
 
             Rect txt = new Rect(r.x + 14f, r.y + 5f, r.width - 150f, r.height - 10f);
-            GUI.Label(txt, $"<b>Nuclear Option ATW v0.9.7 Ready</b>\nPress <b>{hk}</b> anytime to open ATW Settings &amp; Health Check.", _labelStyle);
+            GUI.Label(txt, $"<b>Nuclear Option ATW v0.10.2 Ready</b>\nPress <b>{hk}</b> anytime to open ATW Settings &amp; Health Check.", _labelStyle);
 
             if (GUI.Button(new Rect(r.xMax - 134f, r.y + 8f, 84f, 28f), "Open", _btnGreenStyle))
             {
@@ -541,7 +542,7 @@ namespace NuclearOptionWarpBridge
             // Header bar (draggable)
             GUILayout.BeginHorizontal();
             GUILayout.BeginVertical();
-            GUILayout.Label("Nuclear Option ATW  <color=#7CC4FA>v0.9.7</color>", _titleStyle);
+            GUILayout.Label("Nuclear Option ATW  <color=#7CC4FA>v0.10.2</color>", _titleStyle);
             GUILayout.Label("Asynchronous Timewarp Settings, Health Check & Logs", _subtitleStyle);
             GUILayout.EndVertical();
             GUILayout.FlexibleSpace();
@@ -756,15 +757,18 @@ namespace NuclearOptionWarpBridge
             GUILayout.BeginVertical(_cardStyle);
             GUILayout.Label("Reprojection Tuning", _sectionStyle);
 
-            GUILayout.Label("Clean-Warp Mode (Anti-Smear)", _boldLabelStyle);
-            GUILayout.Label("Auto uses Latewarp's clean warp when GPU budget permits and falls back gracefully under heavy load.", _mutedStyle);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Off", _draft.CleanWarpMode == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 0;
-            if (GUILayout.Button("Auto (Recommended)", _draft.CleanWarpMode == 1 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 1;
-            if (GUILayout.Button("Prefer Always", _draft.CleanWarpMode == 2 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 2;
-            GUILayout.EndHorizontal();
+            if (_liveStatus.Connected && !_liveStatus.CustomWarpActive)
+            {
+                GUILayout.Label("Clean-Warp Mode (Legacy Latewarp)", _boldLabelStyle);
+                GUILayout.Label("Applies only when Legacy NVIDIA Latewarp A/B mode is selected.", _mutedStyle);
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Off", _draft.CleanWarpMode == 0 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 0;
+                if (GUILayout.Button("Auto", _draft.CleanWarpMode == 1 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 1;
+                if (GUILayout.Button("Prefer Always", _draft.CleanWarpMode == 2 ? _btnActiveStyle : _btnStyle, GUILayout.Height(26f))) _draft.CleanWarpMode = 2;
+                GUILayout.EndHorizontal();
+                GUILayout.Space(8f);
+            }
 
-            GUILayout.Space(8f);
             DrawToggleRow("6-DoF World Translation",
                 "Reprojects forward/sideways aircraft motion using depth in addition to camera rotation. Disable only if troubleshooting parallax artifacts.",
                 _draft.Translate6Dof, v => _draft.Translate6Dof = v);
@@ -867,20 +871,27 @@ namespace NuclearOptionWarpBridge
 
                 GUILayout.Space(8f);
                 string hudCov = _liveStatus.HudCoverage >= 0f ? $"{_liveStatus.HudCoverage * 100f:F1}%" : "N/A";
-                string cwShare = _liveStatus.CleanWarpShare >= 0f ? $"{_liveStatus.CleanWarpShare * 100f:F0}%" : "N/A";
+                string extraMetric = !_liveStatus.CustomWarpActive && _liveStatus.CleanWarpShare >= 0f
+                    ? $"   |   <b>Clean-Warp:</b> {_liveStatus.CleanWarpShare * 100f:F0}%"
+                    : "";
                 GUILayout.Label(
                     $"<b>GPU Wait:</b> {_liveStatus.GpuWaitMs:F2} ms (p90 {_liveStatus.GpuWaitP90Ms:F2} ms)   |   " +
                     $"<b>Late Frames:</b> {_liveStatus.LateShare * 100f:F1}%   |   " +
-                    $"<b>HUD Coverage:</b> {hudCov}   |   " +
-                    $"<b>Clean-Warp:</b> {cwShare}", _labelStyle);
+                    $"<b>HUD Coverage:</b> {hudCov}{extraMetric}", _labelStyle);
 
                 GUILayout.Space(6f);
+                string hostLabel = _liveStatus.StandaloneHostActive ? "<color=#6FE08F>Standalone (No ReShade)</color>" : "<color=#E6C86E>ReShade</color>";
+                string engLabel = _liveStatus.CustomWarpActive ? "<color=#6FE08F>Custom HLSL v0.10.2</color>"
+                    : (_liveStatus.LatewarpDllLoaded ? "<color=#E6C86E>Legacy Latewarp</color>" : "<color=#F26D6D>Inactive</color>");
+                string hsLabel = _liveStatus.RenderHandshakeActive ? "<color=#6FE08F>Direct RT</color>"
+                    : (_liveStatus.NgxHooked ? "<color=#E6C86E>Streamline</color>" : "<color=#8FA6BA>Ready (Enter Cockpit)</color>");
                 GUILayout.Label(
                     $"<b>Pipeline:</b>  " +
+                    $"Host: {hostLabel}   " +
+                    $"Engine: {engLabel}   " +
+                    $"Sync: {hsLabel}   " +
                     $"4-Layer: {YesNoBadge(_liveStatus.FourLayerActive)}   " +
                     $"Overlay: {YesNoBadge(_liveStatus.OverlayShown || _wasOverlayBeforeOpen)}   " +
-                    $"Latewarp DLL: {YesNoBadge(_liveStatus.LatewarpDllLoaded)}   " +
-                    $"NGX Hook: {YesNoBadge(_liveStatus.NgxHooked)}   " +
                     $"Raw Input: {YesNoBadge(_liveStatus.InputHelperAlive)}", _labelStyle);
 
                 if (!string.IsNullOrEmpty(_liveStatus.StateText))
@@ -891,8 +902,8 @@ namespace NuclearOptionWarpBridge
             }
             else
             {
-                GUILayout.Label("<color=#F26D6D><b>Not receiving live status from reflex2warp.addon64.</b></color>\n" +
-                    "Verify that ReShade 6.9+ (with full add-on support) is installed for DirectX 12 and that reflex2warp.addon64 is loaded.", _labelStyle);
+                GUILayout.Label("<color=#F26D6D><b>Not receiving live status from NoAtwNative.dll.</b></color>\n" +
+                    "Verify that Nuclear Option is running in DirectX 12 mode and that NoAtwNative.dll is placed next to NuclearOptionWarpBridge.dll.", _labelStyle);
             }
             GUILayout.EndVertical();
 
@@ -907,7 +918,7 @@ namespace NuclearOptionWarpBridge
             string logsDir = GetUnifiedLogsDir();
             GUILayout.BeginVertical(_cardStyle);
             GUILayout.Label("Logs & Diagnostics (Single Folder)", _sectionStyle);
-            GUILayout.Label("Clicking the button below collects all ATW logs and configs (<b>BepInEx LogOutput.log</b>, <b>ReShade.log</b>, <b>Reflex2Warp.ini</b>, <b>WarpBridge.cfg</b>, and a fresh <b>ATW_Diagnostic_Summary.txt</b>) into one folder and opens it in File Explorer.", _mutedStyle);
+            GUILayout.Label("Clicking the button below collects all ATW logs and configs (<b>BepInEx LogOutput.log</b>, <b>NoAtwNative.log</b>, <b>Reflex2Warp.ini</b>, <b>WarpBridge.cfg</b>, and a fresh <b>ATW_Diagnostic_Summary.txt</b>) into one folder and opens it in File Explorer.", _mutedStyle);
             GUILayout.Space(4f);
             GUILayout.Label($"<b>Logs Folder:</b> <color=#9CC2E5>{logsDir}</color>", _mutedStyle);
             GUILayout.Label($"<b>Active INI:</b> <color=#9CC2E5>{(_resolvedIniPath ?? "(not found)")}</color>", _mutedStyle);
@@ -935,9 +946,9 @@ namespace NuclearOptionWarpBridge
             GUILayout.Label("Quick Reference", _sectionStyle);
             GUILayout.Label(
                 "• <b>When ATW activates:</b> Automatically inside any live aircraft cockpit (including Q-4D Hammerhead). Hands control back to the game in menus, hangars, map view, and external cameras.\n" +
-                "• <b>Hotkeys:</b>  <b>F9</b> = ATW Settings  |  <b>F7</b> = Toggle ATW On/Off  |  <b>F10</b> = Dump 1-frame render trace to ReShade.log.\n" +
+                "• <b>Hotkeys:</b>  <b>F9</b> = ATW Settings  |  <b>F7</b> = Toggle ATW On/Off.\n" +
                 "• <b>Presenter Rate (120 Hz vs Native):</b> On CPU-bound setups with GPU headroom, native refresh keeps GPU clocks boosted and recycles frames faster; on GPU-bound setups, 120 Hz cuts overlay GPU cost in half.\n" +
-                "• <b>If ATW pauses or stutters:</b> Disable RTSS / MSI Afterburner for NuclearOption.exe, ensure Borderless Windowed mode, and keep DLSS Frame Generation OFF.",
+                "• <b>If ATW pauses or stutters:</b> Disable RTSS / MSI Afterburner for NuclearOption.exe and ensure Borderless Windowed mode.",
                 _labelStyle);
             GUILayout.EndVertical();
         }
@@ -948,7 +959,7 @@ namespace NuclearOptionWarpBridge
             {
                 GUILayout.BeginVertical(_bannerErrStyle);
                 GUILayout.Label("<b>ATW Status: NOT CONNECTED</b>", _boldLabelStyle);
-                GUILayout.Label("NuclearOptionWarpBridge is loaded, but reflex2warp.addon64 is not reporting live status. Check the Preflight Health Check below.", _labelStyle);
+                GUILayout.Label("NuclearOptionWarpBridge is loaded, but the native ATW runtime (NoAtwNative.dll) is not reporting live status. Check the Preflight Health Check below.", _labelStyle);
                 GUILayout.EndVertical();
             }
             else if (!_applied.AtwEnabled)
@@ -1013,20 +1024,13 @@ namespace NuclearOptionWarpBridge
                     : $"Running on {SystemInfo.graphicsDeviceType}. Set Steam Launch Options to 'Play Nuclear Option (DirectX 12)' or add -force-d3d12."
             });
 
-            // 2. NVIDIA RTX GPU
+            // 2. DirectX 12 GPU (v0.10.2 is vendor-agnostic: NVIDIA, AMD, and Intel supported!)
             string gpu = SystemInfo.graphicsDeviceName ?? "Unknown GPU";
-            bool isNvidia = gpu.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            gpu.IndexOf("GeForce", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            gpu.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
-            bool isRtx = gpu.IndexOf("RTX", StringComparison.OrdinalIgnoreCase) >= 0;
             items.Add(new HealthItem
             {
-                Severity = isRtx ? 0 : (isNvidia ? 1 : 2),
+                Severity = isDx12 ? 0 : 1,
                 Title = $"GPU: {gpu}",
-                Detail = isRtx
-                    ? $"NVIDIA RTX detected ({SystemInfo.graphicsMemorySize} MB VRAM)."
-                    : (isNvidia ? "NVIDIA GPU detected, but Reflex 2 Frame Warp requires an RTX 20/30/40/50 series GPU."
-                                : "AMD/Intel GPU detected — NVIDIA Reflex 2 Latewarp requires an NVIDIA GeForce RTX GPU.")
+                Detail = $"Detected {gpu} ({SystemInfo.graphicsMemorySize} MB VRAM) — v0.10.2 vendor-agnostic HLSL warper supported on NVIDIA, AMD, and Intel."
             });
 
             // 3. Borderless Windowed
@@ -1046,66 +1050,70 @@ namespace NuclearOptionWarpBridge
                 }
             });
 
-            // 4. NuclearOptionDLSS & DLSS FG
-            InspectNuclearDlss(out bool dlssFound, out bool dlssActive, out bool fgOn, out string dlssQuality, out Action disableFgAction);
-            if (!dlssFound)
+            // 4. Layer-1 Warp Engine (v0.10.2 Built-in O(1) Custom HLSL — standalone, zero ReShade/DLSS/NGX/Latewarp!)
+            bool addonConnected = _liveStatus.Connected && _liveStatus.Fresh;
+            bool customWarp = addonConnected && _liveStatus.CustomWarpActive;
+            bool hasLatewarp = (_liveStatus.Connected && _liveStatus.LatewarpDllLoaded) || _diskHasLatewarpDll;
+            items.Add(new HealthItem
             {
-                items.Add(new HealthItem
-                {
-                    Severity = 2,
-                    Title = "NuclearOptionDLSS Prerequisite",
-                    Detail = "NuclearOptionDLSS plugin not detected. Install NuclearOptionDLSS v0.6.4 (Setup.cmd → D) so NGX/DLSS initializes."
-                });
-            }
-            else if (fgOn || (_liveStatus.Connected && _liveStatus.FgOn))
+                Severity = (customWarp || !addonConnected || hasLatewarp) ? 0 : 1,
+                Title = "Standalone Warp Engine (v0.10.2)",
+                Detail = customWarp
+                    ? "Built-in O(1) Custom HLSL 6-DoF Layer-1 Warper active — zero ReShade, DLSS, Streamline, NGX, or Latewarp dependency."
+                    : (addonConnected
+                        ? (hasLatewarp ? "Legacy NVIDIA Latewarp A/B mode active." : "Legacy Latewarp selected but nvngx_latewarp.dll not loaded; set WarpEngine=0 for Custom HLSL v0.10.2.")
+                        : "Built-in O(1) Custom HLSL warper ready (standalone, no ReShade, DLSS, or Latewarp required).")
+            });
+
+            // 5. Optional DLSS Frame Generation conflict check (only surfaced if an external DLSS mod has FG turned ON)
+            InspectNuclearDlss(out bool dlssFound, out bool dlssActive, out bool fgOn, out string dlssQuality, out Action disableFgAction);
+            if (dlssFound && (fgOn || (_liveStatus.Connected && _liveStatus.FgOn)))
             {
                 items.Add(new HealthItem
                 {
                     Severity = 1,
-                    Title = "DLSS Frame Generation is ON",
+                    Title = "DLSS Frame Generation Conflict",
                     Detail = "Turn DLSS Frame Generation OFF for ATW — ATW replaces Frame Generation with lower-latency cockpit reprojection.",
                     FixLabel = disableFgAction != null ? "Disable DLSS FG" : null,
                     FixAction = disableFgAction
                 });
             }
-            else
+            else if (dlssFound && dlssActive)
             {
                 items.Add(new HealthItem
                 {
-                    Severity = dlssActive ? 0 : 1,
-                    Title = "DLSS Super Resolution / NGX",
-                    Detail = dlssActive
-                        ? $"NuclearOptionDLSS active ({dlssQuality}), DLSS Frame Gen OFF."
-                        : "NuclearOptionDLSS installed, but DLSS appears OFF — enable DLSS Quality or DLAA in Graphics Settings so NGX hooks."
+                    Severity = 0,
+                    Title = "Optional DLSS Super Resolution",
+                    Detail = $"External NuclearOptionDLSS detected ({dlssQuality}, Frame Gen OFF) — ATW runs independently."
                 });
             }
 
-            // 5. nvngx_latewarp.dll
-            bool hasLatewarp = (_liveStatus.Connected && _liveStatus.LatewarpDllLoaded) || _diskHasLatewarpDll;
+            // 6. Render-Thread Frame Sync
             items.Add(new HealthItem
             {
-                Severity = hasLatewarp ? 0 : 2,
-                Title = "NVIDIA Latewarp Runtime (nvngx_latewarp.dll)",
-                Detail = hasLatewarp
-                    ? "nvngx_latewarp.dll detected and ready."
-                    : "Missing nvngx_latewarp.dll. Copy it into BepInEx\\plugins\\NuclearOptionDLSS\\Runtime\\nvngx_latewarp.dll."
+                Severity = 0,
+                Title = "Frame Sync (Direct Render-Thread Handshake)",
+                Detail = (addonConnected && _liveStatus.RenderHandshakeActive)
+                    ? "Active (NoAtwRenderEvent paired directly to Unity Time.frameCount)."
+                    : "Ready — binds automatically upon entering the aircraft cockpit."
             });
 
-            // 6. ReShade + reflex2warp.addon64 live connection
-            bool addonConnected = _liveStatus.Connected && _liveStatus.Fresh;
+            // 7. Native ATW Runtime (Standalone NoAtwNative.dll — zero ReShade required!)
             items.Add(new HealthItem
             {
                 Severity = addonConnected ? 0 : 2,
-                Title = "ReShade Add-on (reflex2warp.addon64)",
+                Title = "Native ATW Runtime (NoAtwNative.dll)",
                 Detail = addonConnected
                     ? (_liveStatus.RtssFallback
                         ? "Connected, but RTSS/Afterburner forced in-band fallback. Disable RTSS for NuclearOption.exe for full high-Hz ATW."
-                        : "Connected and reporting live telemetry.")
-                    : (!_diskHasReshade
-                        ? "ReShade (dxgi.dll) not found in game folder. Install ReShade 6.9+ with full add-on support for DirectX 12."
-                        : (!_diskHasAddon
-                            ? "reflex2warp.addon64 not found. Extract the ATW release files into the game folder."
-                            : "Files are present, but reflex2warp.addon64 is not active. Make sure you installed ReShade 'with full add-on support' (not standard)."))
+                        : (_liveStatus.StandaloneHostActive
+                            ? "Standalone BepInEx native runtime active (zero ReShade required) and reporting live telemetry."
+                            : "Connected via legacy ReShade add-on (reflex2warp.addon64) and reporting live telemetry."))
+                    : (_diskHasNativeDll
+                        ? "NoAtwNative.dll found on disk, but not reporting live status yet — check NoAtwNative.log and BepInEx LogOutput.log."
+                        : (_diskHasReshade && _diskHasAddon
+                            ? "Legacy ReShade files present, but reflex2warp.addon64 is not active."
+                            : "NoAtwNative.dll not found next to NuclearOptionWarpBridge.dll. Place NoAtwNative.dll in the plugin folder."))
             });
 
             // 7. Raw mouse input helper
@@ -1265,6 +1273,8 @@ namespace NuclearOptionWarpBridge
 
                 copied += TryCopyLogSafe(Path.Combine(root, "BepInEx", "LogOutput.log"), Path.Combine(logsDir, "BepInEx_LogOutput.log")) ? 1 : 0;
                 copied += TryCopyLogSafe(Path.Combine(root, "BepInEx", "config", "com.nuclearoption.warpbridge.cfg"), Path.Combine(logsDir, "NuclearOptionWarpBridge.cfg")) ? 1 : 0;
+
+                copied += TryCopyLogSafe(Path.Combine(root, "NoAtwNative.log"), Path.Combine(logsDir, "NoAtwNative.log")) ? 1 : 0;
 
                 string reshadeLog = File.Exists(Path.Combine(root, "ReShade.log"))
                     ? Path.Combine(root, "ReShade.log")
@@ -1441,14 +1451,19 @@ namespace NuclearOptionWarpBridge
             try
             {
                 string root = _gameRootDir;
+                string asmDir = Path.GetDirectoryName(typeof(AtwSettingsUi).Assembly.Location) ?? string.Empty;
                 string pluginDir = Path.Combine(root, "BepInEx", "plugins", "NuclearOptionWarpBridge");
                 string iniDir = !string.IsNullOrEmpty(_resolvedIniPath) ? Path.GetDirectoryName(_resolvedIniPath) : root;
 
+                _diskHasNativeDll = (!string.IsNullOrEmpty(asmDir) && File.Exists(Path.Combine(asmDir, "NoAtwNative.dll"))) ||
+                                    File.Exists(Path.Combine(pluginDir, "NoAtwNative.dll")) ||
+                                    File.Exists(Path.Combine(root, "NoAtwNative.dll"));
                 _diskHasReshade = File.Exists(Path.Combine(root, "dxgi.dll")) || File.Exists(Path.Combine(root, "d3d12.dll"));
                 _diskHasAddon = File.Exists(Path.Combine(root, "reflex2warp.addon64")) ||
                                 File.Exists(Path.Combine(pluginDir, "reflex2warp.addon64")) ||
                                 (!string.IsNullOrEmpty(iniDir) && File.Exists(Path.Combine(iniDir, "reflex2warp.addon64")));
-                _diskHasInputHelper = File.Exists(Path.Combine(root, "reflex2warp_input.exe")) ||
+                _diskHasInputHelper = (!string.IsNullOrEmpty(asmDir) && File.Exists(Path.Combine(asmDir, "reflex2warp_input.exe"))) ||
+                                      File.Exists(Path.Combine(root, "reflex2warp_input.exe")) ||
                                       File.Exists(Path.Combine(pluginDir, "reflex2warp_input.exe")) ||
                                       (!string.IsNullOrEmpty(iniDir) && File.Exists(Path.Combine(iniDir, "reflex2warp_input.exe")));
                 _diskHasLatewarpDll = File.Exists(Path.Combine(root, "BepInEx", "plugins", "NuclearOptionDLSS", "Runtime", "nvngx_latewarp.dll")) ||
@@ -1579,7 +1594,7 @@ namespace NuclearOptionWarpBridge
         private string BuildDiagnosticReport()
         {
             var sb = new StringBuilder(1024);
-            sb.AppendLine("=== Nuclear Option ATW v0.9.7 Diagnostic Summary ===");
+            sb.AppendLine("=== Nuclear Option ATW v0.10.2 Diagnostic Summary ===");
             sb.AppendLine($"Timestamp: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             sb.AppendLine($"GPU: {SystemInfo.graphicsDeviceName} ({SystemInfo.graphicsMemorySize} MB VRAM)");
             sb.AppendLine($"Graphics API: {SystemInfo.graphicsDeviceType}");
@@ -1592,7 +1607,7 @@ namespace NuclearOptionWarpBridge
                 sb.AppendLine($"Was Warping Before Menu: {_wasWarpingBeforeOpen} (preOpenGame={_preOpenGameFps:F1}, preOpenOut={_preOpenPresentedFps:F1})");
                 sb.AppendLine($"Live FPS: Game={_liveStatus.GameFps:F1}, Presented={_liveStatus.PresentedFps:F1}, MonitorHz={_liveStatus.RefreshHz:F1}");
                 sb.AppendLine($"GPU Work/Wait: work={_liveStatus.GpuWorkMs:F2}ms, wait={_liveStatus.GpuWaitMs:F2}ms (p90={_liveStatus.GpuWaitP90Ms:F2}ms), late={_liveStatus.LateShare * 100f:F1}%");
-                sb.AppendLine($"Flags: Enabled={_liveStatus.Enabled}, Warping={_liveStatus.Warping}, Overlay={_liveStatus.OverlayShown}, LatewarpDLL={_liveStatus.LatewarpDllLoaded}, NGX={_liveStatus.NgxHooked}, Input={_liveStatus.InputHelperAlive}, FG={_liveStatus.FgOn}, 4Layer={_liveStatus.FourLayerActive}, RTSSFallback={_liveStatus.RtssFallback}");
+                sb.AppendLine($"Flags: Enabled={_liveStatus.Enabled}, Warping={_liveStatus.Warping}, StandaloneHost={_liveStatus.StandaloneHostActive}, CustomWarp={_liveStatus.CustomWarpActive}, RenderHandshake={_liveStatus.RenderHandshakeActive}, Overlay={_liveStatus.OverlayShown}, LatewarpDLL={_liveStatus.LatewarpDllLoaded}, NGX={_liveStatus.NgxHooked}, Input={_liveStatus.InputHelperAlive}, FG={_liveStatus.FgOn}, 4Layer={_liveStatus.FourLayerActive}, RTSSFallback={_liveStatus.RtssFallback}");
             }
             sb.AppendLine($"Applied Settings: AtwEnabled={_applied.AtwEnabled}, PresentFpsCap={_applied.PresentFpsCap}, TargetBaseFps={_applied.TargetBaseFps}, CleanWarp={_applied.CleanWarpMode}, Translate6Dof={_applied.Translate6Dof}, EdgeBlur={_applied.EdgeBlur:F2}, MaxHorizonMs={_applied.MaxHorizonMs:F0}, MotionStrength={_applied.MotionStrength:F2}, FpsIndepLook={_applied.FpsIndependentLook}, ViewSensScale={_applied.ViewSensScale:F2}, ReduceCanopyGlare={_applied.ReduceCanopyGlare}");
             sb.AppendLine("Preflight Checks:");

@@ -41,6 +41,9 @@ namespace NuclearOptionWarpBridge
         public const uint StatusFourLayer = 1u << 7;
         public const uint StatusCleanWarp = 1u << 8;
         public const uint StatusRtssFallback = 1u << 9;
+        public const uint StatusCustomWarp = 1u << 10;
+        public const uint StatusRenderHandshake = 1u << 11;
+        public const uint StatusStandaloneHost = 1u << 12;
     }
 
     // Must match _WarpDev\shared\NoWarpTelemetry.h byte-for-byte (256 bytes).
@@ -183,6 +186,9 @@ namespace NuclearOptionWarpBridge
         public bool FourLayerActive => (Flags & NoWarpConstants.StatusFourLayer) != 0;
         public bool CleanWarpActive => (Flags & NoWarpConstants.StatusCleanWarp) != 0;
         public bool RtssFallback => (Flags & NoWarpConstants.StatusRtssFallback) != 0;
+        public bool CustomWarpActive => (Flags & NoWarpConstants.StatusCustomWarp) != 0;
+        public bool RenderHandshakeActive => (Flags & NoWarpConstants.StatusRenderHandshake) != 0;
+        public bool StandaloneHostActive => (Flags & NoWarpConstants.StatusStandaloneHost) != 0;
     }
 
     internal sealed unsafe class StatusMemoryReader : IDisposable

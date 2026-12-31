@@ -1492,10 +1492,16 @@ void poll() {
     static int64_t last = 0;
     if (ms_since(last) < 500.0) return;
     last = qpc_now();
-    if (!g_api_ready) install_ngx();
-    if (!g_info.sl_hooked) install_sl();
-    if (!g_info.marker_hooked) install_markers();
-    update_dlss_folder();
+    // v0.10.0 Phase 2: Standalone custom HLSL + no_bridge mode installs ZERO NGX/Streamline/NvAPI detours.
+    // Legacy NGX/Streamline hooks are only installed on demand if the user switches to legacy Latewarp A/B
+    // or disables the Nuclear Option bridge.
+    const bool standalone_no = (g_settings.warp_engine == 0) && g_settings.no_bridge_enable;
+    if (!standalone_no) {
+        if (!g_api_ready) install_ngx();
+        if (!g_info.sl_hooked) install_sl();
+        if (!g_info.marker_hooked) install_markers();
+        update_dlss_folder();
+    }
 }
 
 const NgxApi* ngx() { return g_api_ready ? &g_api : nullptr; }

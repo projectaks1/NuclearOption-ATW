@@ -24,10 +24,11 @@ static bool compile(const char* src, const char* name, const char* entry, const 
 
 int main() {
     using namespace r2w::shaders;
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, cockpit_mask, exposure_fit, split_layers, clear_cockpit_depth, cockpit_env_update, character_mask, vs, ps, compose;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, clear_seed, fg_hud, fill, coverage, mask, near_mask, cockpit_mask, exposure_fit, split_layers, clear_cockpit_depth, cockpit_env_update, character_mask, layer1_seed, layer1_warp, vs, ps, compose;
     bool ok = compile(kDepthCopy, "depth_copy", "main", "cs_5_1", depth_copy);
     ok &= compile(kFgHud, "fg_hud", "main", "cs_5_1", fg_hud);
     ok &= compile(kDepthConvert, "depth_conv", "main", "cs_5_1", depth_convert);
+    ok &= compile(kClearSeedDepth, "clear_seed", "main", "cs_5_1", clear_seed);
     ok &= compile(kFill, "fill", "main", "cs_5_1", fill);
     ok &= compile(kCoverage, "coverage", "main", "cs_5_1", coverage);
     ok &= compile(kMask, "mask", "main", "cs_5_1", mask);
@@ -40,6 +41,8 @@ int main() {
     ok &= compile(kClearCockpitDepth, "clear_cp_d", "main", "cs_5_1", clear_cockpit_depth);
     ok &= compile(kCockpitEnvUpdate, "cockpit_env", "main", "cs_5_1", cockpit_env_update);
     ok &= compile(kCharacterMask, "character_mask", "main", "cs_5_1", character_mask);
+    ok &= compile(kLayer1Seed, "layer1_seed", "main", "cs_5_1", layer1_seed);
+    ok &= compile(kLayer1Warp, "layer1_warp", "main", "cs_5_1", layer1_warp);
     ok &= compile(kBlit, "compose_ps", "ps_compose", "ps_5_1", compose);
     if (!ok) return 1;
 
@@ -47,19 +50,25 @@ int main() {
     HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
     std::printf("device       0x%08X\n", unsigned(hr));
     if (FAILED(hr)) return 1;
-    ComPtr<ID3D12RootSignature> cs_rs, cs_rs_split, gfx_rs;
+    ComPtr<ID3D12RootSignature> cs_rs, cs_rs_split, cs_rs_seed, cs_rs_warp, gfx_rs;
     hr = dev->CreateRootSignature(0, coverage->GetBufferPointer(), coverage->GetBufferSize(), IID_PPV_ARGS(&cs_rs));
     std::printf("compute RS   0x%08X\n", unsigned(hr));
     ok &= SUCCEEDED(hr);
     hr = dev->CreateRootSignature(0, split_layers->GetBufferPointer(), split_layers->GetBufferSize(), IID_PPV_ARGS(&cs_rs_split));
     std::printf("split RS     0x%08X\n", unsigned(hr));
     ok &= SUCCEEDED(hr);
+    hr = dev->CreateRootSignature(0, layer1_seed->GetBufferPointer(), layer1_seed->GetBufferSize(), IID_PPV_ARGS(&cs_rs_seed));
+    std::printf("seed RS      0x%08X\n", unsigned(hr));
+    ok &= SUCCEEDED(hr);
+    hr = dev->CreateRootSignature(0, layer1_warp->GetBufferPointer(), layer1_warp->GetBufferSize(), IID_PPV_ARGS(&cs_rs_warp));
+    std::printf("warp RS      0x%08X\n", unsigned(hr));
+    ok &= SUCCEEDED(hr);
     hr = dev->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&gfx_rs));
     std::printf("graphics RS  0x%08X\n", unsigned(hr));
     ok &= SUCCEEDED(hr);
     if (!ok) return 1;
 
-    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fg_hud.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(), cockpit_mask.Get(), exposure_fit.Get(), clear_cockpit_depth.Get(), cockpit_env_update.Get(), character_mask.Get()};
+    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), clear_seed.Get(), fg_hud.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(), cockpit_mask.Get(), exposure_fit.Get(), clear_cockpit_depth.Get(), cockpit_env_update.Get(), character_mask.Get()};
     for (ID3DBlob* b : cs) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = cs_rs.Get();
@@ -76,6 +85,24 @@ int main() {
         ComPtr<ID3D12PipelineState> pso;
         hr = dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
         std::printf("split PSO    0x%08X\n", unsigned(hr));
+        ok &= SUCCEEDED(hr);
+    }
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = cs_rs_seed.Get();
+        d.CS = {layer1_seed->GetBufferPointer(), layer1_seed->GetBufferSize()};
+        ComPtr<ID3D12PipelineState> pso;
+        hr = dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+        std::printf("seed PSO     0x%08X\n", unsigned(hr));
+        ok &= SUCCEEDED(hr);
+    }
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = cs_rs_warp.Get();
+        d.CS = {layer1_warp->GetBufferPointer(), layer1_warp->GetBufferSize()};
+        ComPtr<ID3D12PipelineState> pso;
+        hr = dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));
+        std::printf("warp PSO     0x%08X\n", unsigned(hr));
         ok &= SUCCEEDED(hr);
     }
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,

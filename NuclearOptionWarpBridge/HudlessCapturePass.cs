@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -9,6 +10,55 @@ using UnityEngine.Rendering.Universal;
 
 namespace NuclearOptionWarpBridge
 {
+    // v0.10.0 Phase 2: Resolves the native render-thread frame-ID handshake callback exported by
+    // reflex2warp.addon64 (or Phase 3 NoAtwNative.dll) so Unity's render thread deterministically hands
+    // exact Time.frameCount to the warper right before Present — zero DLSS, zero Streamline, zero Reflex markers.
+    internal static class NativeRenderEventBridge
+    {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+        private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true, SetLastError = false)]
+        private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+        private static IntPtr _cachedFn = IntPtr.Zero;
+        private static int _lastProbeFrame = -1000;
+        private static bool _logged;
+
+        public static IntPtr GetCallback(Action<string> logInfo = null)
+        {
+            if (_cachedFn != IntPtr.Zero) return _cachedFn;
+            int now = Time.frameCount;
+            if (now - _lastProbeFrame < 60) return IntPtr.Zero;
+            _lastProbeFrame = now;
+            try
+            {
+                IntPtr mod = GetModuleHandleW("NoAtwNative.dll");
+                string modName = "NoAtwNative.dll";
+                if (mod == IntPtr.Zero)
+                {
+                    mod = GetModuleHandleW("reflex2warp.addon64");
+                    modName = "reflex2warp.addon64";
+                }
+                if (mod != IntPtr.Zero)
+                {
+                    IntPtr fn = GetProcAddress(mod, "NoAtwRenderEvent");
+                    if (fn != IntPtr.Zero)
+                    {
+                        _cachedFn = fn;
+                        if (!_logged)
+                        {
+                            _logged = true;
+                            logInfo?.Invoke($"v0.10.2 Deterministic render-thread frame handshake bound: {modName}!NoAtwRenderEvent=0x{fn.ToInt64():X}");
+                        }
+                    }
+                }
+            }
+            catch { }
+            return _cachedFn;
+        }
+    }
+
     // Captures the URP final color target right at RenderPassEvent.AfterRendering (600),
     // before Screen Space - Overlay Canvas UI (minimap, flares, capacitor, chat, etc.) draws.
     internal sealed class HudlessCapturePass : ScriptableRenderPass, IDisposable
@@ -18,6 +68,8 @@ namespace NuclearOptionWarpBridge
             public TextureHandle Color;
             public RenderTexture Target;
             public bool FlipY;
+            public IntPtr RenderEventFn;
+            public uint FrameIndex;
         }
 
         private struct RetiredRt
@@ -44,6 +96,9 @@ namespace NuclearOptionWarpBridge
             int slot = (int)(frame % RingCount);
             return _nativePtrs[slot];
         }
+#if EVAL_HARNESS
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+#endif
 
         public HudlessCapturePass(Action<string> logInfo = null, bool warpFlightHud = true, bool splitAircraftHud = false)
         {
@@ -139,6 +194,8 @@ namespace NuclearOptionWarpBridge
                 data.Color = srcTex;
                 data.Target = targetRt;
                 data.FlipY = FlipY;
+                data.RenderEventFn = NativeRenderEventBridge.GetCallback(_logInfo);
+                data.FrameIndex = curFrame;
                 builder.UseTexture(data.Color, AccessFlags.Read);
                 builder.AllowPassCulling(false);
                 builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
@@ -151,6 +208,8 @@ namespace NuclearOptionWarpBridge
                         cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(1f, -1f), new Vector2(0f, 1f));
                     else
                         cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target));
+                    if (d.RenderEventFn != IntPtr.Zero && d.FrameIndex > 0)
+                        cmd.IssuePluginEventAndData(d.RenderEventFn, unchecked((int)d.FrameIndex), IntPtr.Zero);
                 });
             }
 
@@ -237,6 +296,9 @@ namespace NuclearOptionWarpBridge
             int slot = (int)(frame % RingCount);
             return _nativePtrs[slot];
         }
+#if EVAL_HARNESS
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+#endif
 
         public CockpitMaskCapturePass(Action<string> logInfo = null)
         {
@@ -428,6 +490,9 @@ namespace NuclearOptionWarpBridge
         public bool FlipY { get; set; } = true;
 
         public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+#if EVAL_HARNESS
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+#endif
 
         public WorldDepthCapturePass(Action<string> logInfo = null)
         {
@@ -1038,6 +1103,9 @@ namespace NuclearOptionWarpBridge
         public WorldPreCockpitCapturePass FallbackHdrPass { get; set; }
 
         public ulong GetPtrForFrame(uint frame) => _nativePtrs[(int)(frame % RingCount)];
+#if EVAL_HARNESS
+        public RenderTexture GetRtForFrame(uint frame) => _rts[(int)(frame % RingCount)];
+#endif
 
         public WorldPostCapturePass(Action<string> logInfo = null)
         {

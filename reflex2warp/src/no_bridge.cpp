@@ -49,6 +49,8 @@ std::atomic<uint64_t> g_hudless_alive_ptr{0};
 std::atomic<uint32_t> g_hudless_state{0x04u};  // D3D12_RESOURCE_STATE_RENDER_TARGET
 std::atomic<bool> g_hudless_seen_barrier{false};
 std::atomic<int64_t> g_last_world_depth_qpc{0};
+std::atomic<uint32_t> g_render_event_frame{0};
+std::atomic<int64_t> g_render_event_qpc{0};
 
 const void* ensure_mapped() {
     if (g_view) return g_view;
@@ -255,6 +257,62 @@ bool find_frame(uint32_t frame_index, FrameRecord& out) {
         g_last_world_depth_qpc.store(0, std::memory_order_relaxed);
     }
     return true;
+}
+
+void note_render_event(uint32_t frame_index, int64_t qpc) {
+    if (frame_index == 0) return;
+    g_render_event_frame.store(frame_index, std::memory_order_release);
+    g_render_event_qpc.store(qpc ? qpc : qpc_now(), std::memory_order_release);
+}
+
+bool latest_render_frame(uint32_t& out_frame_index, int64_t& out_qpc) {
+    const int64_t q = g_render_event_qpc.load(std::memory_order_acquire);
+    const uint32_t f = g_render_event_frame.load(std::memory_order_acquire);
+    if (!q || !f) return false;
+    out_frame_index = f;
+    out_qpc = q;
+    return true;
+}
+
+bool has_recent_render_event(double max_age_ms) {
+    const int64_t q = g_render_event_qpc.load(std::memory_order_acquire);
+    const uint32_t f = g_render_event_frame.load(std::memory_order_acquire);
+    return q > 0 && f > 0 && ms_since(q) <= max_age_ms;
+}
+
+bool find_latest_frame(FrameRecord& out) {
+    out = FrameRecord{};
+    if (!g_settings.no_bridge_enable) return false;
+    const void* view = ensure_ring_mapped();
+    if (!view) return false;
+    bool found = false;
+    uint32_t best_frame = 0;
+    int64_t best_qpc = 0;
+    for (uint32_t i = 0; i < NO_WARP_RING_SLOTS; ++i) {
+        const auto* slot_bytes = static_cast<const volatile uint8_t*>(view) + (SIZE_T(i) * sizeof(NoWarpFrameSlotV1));
+        const auto* seq_ptr = reinterpret_cast<const volatile LONG*>(slot_bytes);
+        NoWarpFrameSlotV1 tmp{};
+        bool ok = false;
+        for (int attempt = 0; attempt < kMaxSeqlockTries; ++attempt) {
+            const uint32_t s1 = static_cast<uint32_t>(ReadAcquire(seq_ptr));
+            if (s1 & 1u) continue;
+            std::memcpy(&tmp, const_cast<const uint8_t*>(slot_bytes), sizeof(NoWarpFrameSlotV1));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t s2 = static_cast<uint32_t>(ReadNoFence(seq_ptr));
+            if (s1 == s2 && s1 != 0) {
+                ok = true;
+                break;
+            }
+        }
+        if (!ok || tmp.frameIndex == 0 || tmp.renderQpc <= 0) continue;
+        if (!found || int32_t(tmp.frameIndex - best_frame) > 0 ||
+            (tmp.frameIndex == best_frame && tmp.renderQpc > best_qpc)) {
+            best_frame = tmp.frameIndex;
+            best_qpc = tmp.renderQpc;
+            found = true;
+        }
+    }
+    return found ? find_frame(best_frame, out) : false;
 }
 
 void quat_normalize(float q[4]) {
@@ -1053,7 +1111,7 @@ bool extrapolate(const Snapshot& snap, int64_t target_qpc, int64_t ref_qpc, floa
     return true;
 }
 
-bool evaluate_frame_cam(uint64_t present, camera::FrameCam& out) {
+bool evaluate_frame_cam(uint64_t present, camera::FrameCam& out, uint32_t frame_index, bool from_ngx) {
     out = camera::FrameCam{};
     if (!g_settings.no_bridge_enable) return false;
 
@@ -1063,13 +1121,23 @@ bool evaluate_frame_cam(uint64_t present, camera::FrameCam& out) {
     if (!valid_basis(pkt.camRight, pkt.camUp, pkt.camForward) || !finite3(pkt.camPos)) return false;
 
     out.valid = true;
-    out.ngx = true;
+    out.ngx = from_ngx;
+    out.has_index = (frame_index != 0);
+    out.index = frame_index;
     out.reset = (pkt.flags & NO_WARP_FLAG_ORIGIN_SHIFTED) != 0;
     out.present = present;
     out.qpc = pkt.qpcTimestamp;
     out.orientation_ok = true;
     out.position_ok = true;
     std::memcpy(out.pos, pkt.camPos, sizeof(out.pos));
+    if (frame_index != 0) {
+        FrameRecord fr;
+        if (find_frame(frame_index, fr)) {
+            if (fr.render_qpc > 0) out.qpc = fr.render_qpc;
+            if (fr.has_cam_pos) std::memcpy(out.pos, fr.cam_pos, sizeof(out.pos));
+            if (fr.flags & NO_WARP_FLAG_ORIGIN_SHIFTED) out.reset = true;
+        }
+    }
     std::memcpy(out.fwd, pkt.camForward, sizeof(out.fwd));
     std::memcpy(out.up, pkt.camUp, sizeof(out.up));
     std::memcpy(out.right, pkt.camRight, sizeof(out.right));
@@ -1259,6 +1327,8 @@ void shutdown() {
     g_hudless_alive_ptr.store(0, std::memory_order_relaxed);
     g_hudless_seen_barrier.store(false, std::memory_order_relaxed);
     g_last_world_depth_qpc.store(0, std::memory_order_relaxed);
+    g_render_event_frame.store(0, std::memory_order_relaxed);
+    g_render_event_qpc.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace r2w::no_bridge
