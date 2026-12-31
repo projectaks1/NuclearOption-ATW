@@ -260,6 +260,166 @@ namespace NuclearOptionWarpBridge
         }
     }
 
+    // v0.10.2: Stock URP CopyDepth helper so CockpitMaskCapturePass and WorldDepthCapturePass
+    // resolve MSAA2x/4x/8x (and 1x) reversed-Z depth buffers cleanly into 1x R32_SFloat targets
+    // on D3D12/D3D11/Vulkan without relying on NuclearOptionDLSS forcing MSAA off.
+    internal static class UrpDepthCopyHelper
+    {
+        private static bool _reflectInit;
+        private static FieldInfo _urCopyDepthPassField;
+        private static FieldInfo _cdpMaterialField;
+
+        internal static readonly GlobalKeyword KwDepthMsaa2 = GlobalKeyword.Create("_DEPTH_MSAA_2");
+        internal static readonly GlobalKeyword KwDepthMsaa4 = GlobalKeyword.Create("_DEPTH_MSAA_4");
+        internal static readonly GlobalKeyword KwDepthMsaa8 = GlobalKeyword.Create("_DEPTH_MSAA_8");
+        internal static readonly GlobalKeyword KwOutputDepth = GlobalKeyword.Create("_OUTPUT_DEPTH");
+        internal static readonly int CameraDepthAttachmentId = Shader.PropertyToID("_CameraDepthAttachment");
+        internal static readonly int ZWriteId = Shader.PropertyToID("_ZWrite");
+
+        private static void EnsureReflection()
+        {
+            if (_reflectInit) return;
+            _reflectInit = true;
+            try
+            {
+                const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+                _urCopyDepthPassField = typeof(UniversalRenderer).GetField("m_CopyDepthPass", Any);
+                if (_urCopyDepthPassField != null)
+                    _cdpMaterialField = _urCopyDepthPassField.FieldType.GetField("m_CopyDepthMaterial", Any);
+            }
+            catch { }
+        }
+
+        internal static Shader TryGetCopyDepthShader(ScriptableRenderer renderer)
+        {
+            EnsureReflection();
+            try
+            {
+                if (renderer != null && _urCopyDepthPassField != null && _cdpMaterialField != null)
+                {
+                    object pass = _urCopyDepthPassField.GetValue(renderer);
+                    if (pass != null)
+                    {
+                        Material mat = _cdpMaterialField.GetValue(pass) as Material;
+                        if (mat != null && mat.shader != null)
+                            return mat.shader;
+                    }
+                }
+            }
+            catch { }
+            return Shader.Find("Hidden/Universal Render Pipeline/CopyDepth");
+        }
+
+        internal static Material EnsureMaterial(ref Material mat, ScriptableRenderer renderer, string name)
+        {
+            if (mat != null && mat.shader != null)
+                return mat;
+            Shader shader = TryGetCopyDepthShader(renderer);
+            if (shader == null)
+                return null;
+            if (mat != null)
+                UnityEngine.Object.Destroy(mat);
+            mat = new Material(shader)
+            {
+                name = name,
+                hideFlags = HideFlags.HideAndDontSave
+            };
+            return mat;
+        }
+
+        internal static RenderTexture EnsureResolveRt(ref RenderTexture rt, int width, int height, string name)
+        {
+            if (width <= 0 || height <= 0)
+                return null;
+            if (rt != null && rt.IsCreated() && rt.width == width && rt.height == height)
+                return rt;
+            if (rt != null)
+            {
+                rt.Release();
+                UnityEngine.Object.Destroy(rt);
+                rt = null;
+            }
+            var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R32_SFloat, 0)
+            {
+                msaaSamples = 1,
+                useMipMap = false,
+                autoGenerateMips = false,
+                sRGB = false,
+                enableRandomWrite = false
+            };
+            rt = new RenderTexture(desc)
+            {
+                name = name,
+                hideFlags = HideFlags.HideAndDontSave,
+                filterMode = FilterMode.Point,
+                wrapMode = TextureWrapMode.Clamp
+            };
+            rt.Create();
+            return rt;
+        }
+
+        internal static void BlitDepthToR32(
+            CommandBuffer cmd,
+            RTHandle src,
+            RenderTexture resolveRt,
+            RenderTexture target,
+            Material copyDepthMat,
+            int descMsaaSamples,
+            bool flipY,
+            int viewW,
+            int viewH)
+        {
+            if (src == null || target == null || !target.IsCreated())
+                return;
+
+            int rw = src.rt != null ? src.rt.width : 0;
+            int rh = src.rt != null ? src.rt.height : 0;
+            float sx = (rw > 0 && viewW > 0 && viewW < rw) ? ((float)viewW / (float)rw) : 1f;
+            float sy = (rh > 0 && viewH > 0 && viewH < rh) ? ((float)viewH / (float)rh) : 1f;
+
+            int samples = 1;
+            if (SystemInfo.supportsMultisampledTextures != 0)
+            {
+                if (src.rt != null && src.rt.antiAliasing > 1)
+                    samples = src.rt.antiAliasing;
+                else if (descMsaaSamples > 1)
+                    samples = descMsaaSamples;
+            }
+
+            if (samples > 1 && copyDepthMat != null)
+            {
+                // URP's CopyDepth shader uses LOAD_TEXTURE2D_X_MSAA with integer positionCS.xy when
+                // _DEPTH_MSAA_2/4/8 is active (ignoring _BlitScaleBias), so resolve 1:1 into a 1x R32F
+                // scratch RT first and then run the exact same cmd.Blit Y-flip + viewport crop as 1x.
+                RenderTexture resolvedTarget = (resolveRt != null && resolveRt.IsCreated()) ? resolveRt : target;
+                cmd.SetKeyword(in KwDepthMsaa2, samples == 2);
+                cmd.SetKeyword(in KwDepthMsaa4, samples == 4);
+                cmd.SetKeyword(in KwDepthMsaa8, samples == 8);
+                cmd.SetKeyword(in KwOutputDepth, false);
+                copyDepthMat.SetTexture(CameraDepthAttachmentId, src);
+                copyDepthMat.SetFloat(ZWriteId, 0f);
+                cmd.SetRenderTarget(new RenderTargetIdentifier(resolvedTarget));
+                cmd.SetViewport(new Rect(0f, 0f, resolvedTarget.width, resolvedTarget.height));
+                Blitter.BlitTexture(cmd, src, new Vector4(1f, 1f, 0f, 0f), copyDepthMat, 0);
+
+                if (resolvedTarget != target)
+                {
+                    if (flipY)
+                        cmd.Blit(resolvedTarget, new RenderTargetIdentifier(target), new Vector2(sx, -sy), new Vector2(0f, sy));
+                    else
+                        cmd.Blit(resolvedTarget, new RenderTargetIdentifier(target), new Vector2(sx, sy), Vector2.zero);
+                }
+            }
+            else
+            {
+                if (flipY)
+                    cmd.Blit(src.nameID, new RenderTargetIdentifier(target), new Vector2(sx, -sy), new Vector2(0f, sy));
+                else
+                    cmd.Blit(src.nameID, new RenderTargetIdentifier(target), new Vector2(sx, sy), Vector2.zero);
+            }
+        }
+    }
+
     // V7: Captures cockpitCamRender's native depth buffer right after opaque cockpit meshes draw.
     // Because Nuclear Option draws the cockpit on a dedicated overlay camera (cockpitCamRender) that clears
     // depth to 0.0 (reversed-Z), any pixel with depth > 0 in this R32_SFloat copy is a pixel-exact cockpit pixel.
@@ -268,7 +428,10 @@ namespace NuclearOptionWarpBridge
         private sealed class PassData
         {
             public TextureHandle Depth;
+            public RenderTexture ResolveRt;
             public RenderTexture Target;
+            public Material CopyDepthMat;
+            public int MsaaSamples;
             public bool FlipY;
             public int ViewW;
             public int ViewH;
@@ -285,6 +448,8 @@ namespace NuclearOptionWarpBridge
         private readonly ulong[] _nativePtrs = new ulong[RingCount];
         private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
         private readonly Action<string> _logInfo;
+        private Material _copyDepthMat;
+        private RenderTexture _resolveRt;
         private string _lastLoggedCam;
 
         public ulong NativePtr { get; private set; }
@@ -381,11 +546,21 @@ namespace NuclearOptionWarpBridge
             var srcDesc = renderGraph.GetTextureDesc(srcDepth);
             int viewW = camData.cameraTargetDescriptor.width;
             int viewH = camData.cameraTargetDescriptor.height;
+            int msaaSamples = (int)srcDesc.msaaSamples;
+            Material copyMat = msaaSamples > 1
+                ? UrpDepthCopyHelper.EnsureMaterial(ref _copyDepthMat, camData.renderer, "NoWarpCockpitCopyDepth")
+                : null;
+            RenderTexture resolveRt = (msaaSamples > 1 && copyMat != null)
+                ? UrpDepthCopyHelper.EnsureResolveRt(ref _resolveRt, srcDesc.width, srcDesc.height, "NoWarpCockpitDepthResolveRT")
+                : null;
 
             using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpCockpitMaskCapture", out PassData data))
             {
                 data.Depth = srcDepth;
+                data.ResolveRt = resolveRt;
                 data.Target = targetRt;
+                data.CopyDepthMat = copyMat;
+                data.MsaaSamples = msaaSamples;
                 data.FlipY = FlipY;
                 data.ViewW = viewW;
                 data.ViewH = viewH;
@@ -393,18 +568,8 @@ namespace NuclearOptionWarpBridge
                 builder.AllowPassCulling(false);
                 builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
                 {
-                    if (d.Target == null || !d.Target.IsCreated())
-                        return;
                     CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
-                    RTHandle src = d.Depth;
-                    int rw = src.rt != null ? src.rt.width : 0;
-                    int rh = src.rt != null ? src.rt.height : 0;
-                    float sx = (rw > 0 && d.ViewW > 0 && d.ViewW < rw) ? ((float)d.ViewW / (float)rw) : 1f;
-                    float sy = (rh > 0 && d.ViewH > 0 && d.ViewH < rh) ? ((float)d.ViewH / (float)rh) : 1f;
-                    if (d.FlipY)
-                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, -sy), new Vector2(0f, sy));
-                    else
-                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, sy), Vector2.zero);
+                    UrpDepthCopyHelper.BlitDepthToR32(cmd, d.Depth, d.ResolveRt, d.Target, d.CopyDepthMat, d.MsaaSamples, d.FlipY, d.ViewW, d.ViewH);
                 });
             }
 
@@ -418,7 +583,7 @@ namespace NuclearOptionWarpBridge
                 _lastLoggedCam = camName;
                 float near = camData.camera != null ? camData.camera.nearClipPlane : 0f;
                 float far = camData.camera != null ? camData.camera.farClipPlane : 0f;
-                _logInfo?.Invoke($"CockpitMaskCapturePass active ({RingCount}x ring): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height} view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
+                _logInfo?.Invoke($"CockpitMaskCapturePass active ({RingCount}x ring, copyDepth={(copyMat != null)}): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height}(msaa={srcDesc.msaaSamples}) view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
             }
         }
 
@@ -443,6 +608,17 @@ namespace NuclearOptionWarpBridge
         public void Dispose()
         {
             NativePtr = 0;
+            if (_copyDepthMat != null)
+            {
+                UnityEngine.Object.Destroy(_copyDepthMat);
+                _copyDepthMat = null;
+            }
+            if (_resolveRt != null)
+            {
+                _resolveRt.Release();
+                UnityEngine.Object.Destroy(_resolveRt);
+                _resolveRt = null;
+            }
             for (int i = 0; i < RingCount; i++)
             {
                 if (_rts[i] != null)
@@ -466,7 +642,10 @@ namespace NuclearOptionWarpBridge
         private sealed class PassData
         {
             public TextureHandle Depth;
+            public RenderTexture ResolveRt;
             public RenderTexture Target;
+            public Material CopyDepthMat;
+            public int MsaaSamples;
             public bool FlipY;
             public int ViewW;
             public int ViewH;
@@ -483,6 +662,8 @@ namespace NuclearOptionWarpBridge
         private readonly ulong[] _nativePtrs = new ulong[RingCount];
         private readonly List<RetiredRt> _retireQueue = new List<RetiredRt>(8);
         private readonly Action<string> _logInfo;
+        private Material _copyDepthMat;
+        private RenderTexture _resolveRt;
         private string _lastLoggedCam;
 
         public ulong NativePtr { get; private set; }
@@ -573,11 +754,21 @@ namespace NuclearOptionWarpBridge
             var srcDesc = renderGraph.GetTextureDesc(srcDepth);
             int viewW = camData.cameraTargetDescriptor.width;
             int viewH = camData.cameraTargetDescriptor.height;
+            int msaaSamples = (int)srcDesc.msaaSamples;
+            Material copyMat = msaaSamples > 1
+                ? UrpDepthCopyHelper.EnsureMaterial(ref _copyDepthMat, camData.renderer, "NoWarpWorldCopyDepth")
+                : null;
+            RenderTexture resolveRt = (msaaSamples > 1 && copyMat != null)
+                ? UrpDepthCopyHelper.EnsureResolveRt(ref _resolveRt, srcDesc.width, srcDesc.height, "NoWarpWorldDepthResolveRT")
+                : null;
 
             using (IUnsafeRenderGraphBuilder builder = renderGraph.AddUnsafePass<PassData>("NoWarpWorldDepthCapture", out PassData data))
             {
                 data.Depth = srcDepth;
+                data.ResolveRt = resolveRt;
                 data.Target = targetRt;
+                data.CopyDepthMat = copyMat;
+                data.MsaaSamples = msaaSamples;
                 data.FlipY = FlipY;
                 data.ViewW = viewW;
                 data.ViewH = viewH;
@@ -585,18 +776,8 @@ namespace NuclearOptionWarpBridge
                 builder.AllowPassCulling(false);
                 builder.SetRenderFunc(static (PassData d, UnsafeGraphContext ctx) =>
                 {
-                    if (d.Target == null || !d.Target.IsCreated())
-                        return;
                     CommandBuffer cmd = CommandBufferHelpers.GetNativeCommandBuffer(ctx.cmd);
-                    RTHandle src = d.Depth;
-                    int rw = src.rt != null ? src.rt.width : 0;
-                    int rh = src.rt != null ? src.rt.height : 0;
-                    float sx = (rw > 0 && d.ViewW > 0 && d.ViewW < rw) ? ((float)d.ViewW / (float)rw) : 1f;
-                    float sy = (rh > 0 && d.ViewH > 0 && d.ViewH < rh) ? ((float)d.ViewH / (float)rh) : 1f;
-                    if (d.FlipY)
-                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, -sy), new Vector2(0f, sy));
-                    else
-                        cmd.Blit(src.nameID, new RenderTargetIdentifier(d.Target), new Vector2(sx, sy), Vector2.zero);
+                    UrpDepthCopyHelper.BlitDepthToR32(cmd, d.Depth, d.ResolveRt, d.Target, d.CopyDepthMat, d.MsaaSamples, d.FlipY, d.ViewW, d.ViewH);
                 });
             }
 
@@ -610,7 +791,7 @@ namespace NuclearOptionWarpBridge
                 _lastLoggedCam = camName;
                 float near = camData.camera != null ? camData.camera.nearClipPlane : 0f;
                 float far = camData.camera != null ? camData.camera.farClipPlane : 0f;
-                _logInfo?.Invoke($"V8.3 WorldDepthCapturePass active ({RingCount}x ring): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height} view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
+                _logInfo?.Invoke($"V8.3 WorldDepthCapturePass active ({RingCount}x ring, copyDepth={(copyMat != null)}): cam={camName} near={near:F3} far={far:F1} src={srcDesc.width}x{srcDesc.height}(msaa={srcDesc.msaaSamples}) view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} flipY={FlipY} frame={LastCapturedFrame}");
             }
         }
 
@@ -635,6 +816,17 @@ namespace NuclearOptionWarpBridge
         public void Dispose()
         {
             NativePtr = 0;
+            if (_copyDepthMat != null)
+            {
+                UnityEngine.Object.Destroy(_copyDepthMat);
+                _copyDepthMat = null;
+            }
+            if (_resolveRt != null)
+            {
+                _resolveRt.Release();
+                UnityEngine.Object.Destroy(_resolveRt);
+                _resolveRt = null;
+            }
             for (int i = 0; i < RingCount; i++)
             {
                 if (_rts[i] != null)
@@ -971,7 +1163,7 @@ namespace NuclearOptionWarpBridge
             if (_lastLoggedCam != camName)
             {
                 _lastLoggedCam = camName;
-                _logInfo?.Invoke($"V8 WorldPreCockpitCapturePass active ({RingCount}x ring, Blitter): cam={camName} src={srcDesc.width}x{srcDesc.height}({srcDesc.colorFormat}) view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
+                _logInfo?.Invoke($"V8 WorldPreCockpitCapturePass active ({RingCount}x ring, Blitter): cam={camName} src={srcDesc.width}x{srcDesc.height}({srcDesc.colorFormat},msaa={srcDesc.msaaSamples}) view={viewW}x{viewH} rt={targetRt.width}x{targetRt.height} ptr=0x{ptr:X} frame={LastCapturedFrame}");
             }
         }
 
@@ -1278,9 +1470,11 @@ namespace NuclearOptionWarpBridge
                 }
             }
 
-            Vector4 scaleBias = fromDlss
-                ? new Vector4(1f, 1f, 0f, 0f)
-                : (FlipY ? new Vector4(1f, -1f, 0f, 1f) : new Vector4(1f, 1f, 0f, 0f));
+            bool srcAlreadyFlipped = fromDlss || (FallbackHdrPass != null && FallbackHdrPass.FlipY);
+            bool needFlip = FlipY != srcAlreadyFlipped;
+            Vector4 scaleBias = needFlip
+                ? new Vector4(1f, -1f, 0f, 1f)
+                : new Vector4(1f, 1f, 0f, 0f);
 
             // V8.2.1: AddUnsafePass avoids importing NuclearDLSS::output (which NGX transitions natively) or
             // targetRt into RenderGraph, ensuring targetRt always ends in D3D12_RESOURCE_STATE_RENDER_TARGET
